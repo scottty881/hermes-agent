@@ -5062,16 +5062,26 @@ def cmd_wg_status(args):
 
     # ---- swarm state
     swarm = load_swarm_state()
-    live_count = len(live)
     cap = int(swarm.get("cap") or 0)
-    headroom = max(0, cap - live_count) if cap else 0
+    # The swarm's internal gate uses `tracked ∩ live` — human `wts-*`
+    # sessions (PR-* workers, etc.) don't count. Show both numbers so
+    # humans can see why headroom is what it is.
+    tracked = set(swarm.get("spawned") or [])
+    ours_live = tracked & live
+    others_live = live - tracked
+    fleet_count = len(ours_live)
+    headroom = max(0, cap - fleet_count) if cap else 0
 
     show_all = bool(getattr(args, "all", False))
 
     # -------- print ---------------------------------------------------
-    print(f"Swarm: enabled={swarm.get('enabled')} cap={cap} live={live_count} headroom={headroom}")
+    print(
+        f"Swarm: enabled={swarm.get('enabled')} cap={cap} "
+        f"ours_live={fleet_count} headroom={headroom}  "
+        f"(others: {len(others_live)} human wts-* sessions not counted)"
+    )
     if swarm.get("enabled") and headroom == 0 and cap:
-        print(f"  ⚠ fleet saturated (live={live_count} ≥ cap={cap}) — no new spawns will occur")
+        print(f"  ⚠ fleet saturated (ours={fleet_count} ≥ cap={cap}) — no new spawns will occur")
     print("")
 
     # Active workers section: any worker that is either alive in tmux

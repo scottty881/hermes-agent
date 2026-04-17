@@ -13,14 +13,21 @@ import subprocess
 import time
 from dataclasses import dataclass
 
+import json
+import pathlib
+
 from hermes_cli.workgraph import (
     load_swarm_state,
+    nudge_tmux_pane,
     oldest_open_demand,
     save_swarm_state,
     tracked_spawned_workers,
     unregister_spawned_worker,
 )
 from hermes_cli.workgraph_spawner import run_spawn
+
+# Workers in "waiting" status longer than this get an auto-nudge.
+STALE_WAIT_SECONDS = 120  # 2 minutes
 
 
 def _live_wts_sessions() -> set[str]:
@@ -88,6 +95,57 @@ def tick(cap: int | None = None) -> TickResult:
     return TickResult(True, result.demand_id, f"spawned {result.demand_id} ({result.slug})")
 
 
+def nudge_stale_workers() -> list[str]:
+    """Auto-poke workers that have been 'waiting' too long.
+
+    Checks snapshot `updatedAt` + `status == 'waiting'` for tracked workers.
+    If a worker has been waiting longer than STALE_WAIT_SECONDS, sends a
+    tmux nudge telling it to continue autonomously.
+
+    Returns list of session names that were nudged.
+    """
+    from datetime import datetime, timezone
+    tracked = tracked_spawned_workers()
+    if not tracked:
+        return []
+    snap_dir = pathlib.Path.home() / ".pi/agent/workgraph/sessions"
+    if not snap_dir.exists():
+        return []
+    now = datetime.now(timezone.utc)
+    nudged: list[str] = []
+    for name in tracked:
+        snap_path = snap_dir / f"{name}.json"
+        if not snap_path.exists():
+            continue
+        try:
+            snap = json.loads(snap_path.read_text())
+        except Exception:
+            continue
+        if snap.get("status") != "waiting":
+            continue
+        updated = snap.get("updatedAt")
+        if not updated:
+            continue
+        try:
+            # Parse ISO timestamp (may have or lack Z/timezone)
+            updated_str = updated.replace("Z", "+00:00")
+            ts = datetime.fromisoformat(updated_str)
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            age_s = (now - ts).total_seconds()
+        except Exception:
+            continue
+        if age_s >= STALE_WAIT_SECONDS:
+            msg = (
+                "You have been idle. Continue working autonomously. "
+                "Do not wait for human feedback. Complete the task, "
+                "then run hermes wg-resolve and hermes wg-teardown."
+            )
+            if nudge_tmux_pane(name, msg):
+                nudged.append(name)
+    return nudged
+
+
 def run_until_stopped(
     interval_s: float = 10.0,
     cap: int | None = None,
@@ -116,6 +174,14 @@ def run_until_stopped(
         effective_cap = cap if cap is not None else int(state.get("cap") or 6)
         result = tick(cap=effective_cap)
         results.append(result)
+        # Nudge any tracked workers that have been idle too long.
+        try:
+            poked = nudge_stale_workers()
+            if poked and on_tick:
+                for name in poked:
+                    on_tick(TickResult(False, None, f"nudged idle worker {name}"))
+        except Exception:
+            pass
         if on_tick is not None:
             try:
                 on_tick(result)
