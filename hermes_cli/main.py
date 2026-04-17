@@ -4833,6 +4833,576 @@ def cmd_logs(args):
     )
 
 
+# ---------------------------------------------------------------------------
+# Workgraph non-interactive subcommands (wg-claim / wg-resolve / wg-show)
+#
+# These are the CLI equivalents of the /wg-* slash commands registered in
+# the hermes REPL. They exist so that spawned workers — which run `pi`, not
+# `hermes` — can mutate workgraph state from their bash tool, e.g.
+#
+#     bash: hermes wg-claim D-1776431802454278764
+#     bash: hermes wg-resolve D-1776431802454278764 shipped feature X
+# ---------------------------------------------------------------------------
+
+
+def _worker_id_default(explicit: str | None = None) -> str:
+    """Best-effort identifier for the current worker.
+
+    Order of preference:
+      1. explicit argument from --as
+      2. $HERMES_WORKER_ID env var
+      3. $TMUX pane's session name (via tmux display-message)
+      4. literal "worker"
+    """
+    import os
+    import subprocess
+
+    if explicit:
+        return explicit
+    env = os.environ.get("HERMES_WORKER_ID")
+    if env:
+        return env
+    if os.environ.get("TMUX"):
+        try:
+            out = subprocess.check_output(
+                ["tmux", "display-message", "-p", "#S"],
+                stderr=subprocess.DEVNULL, text=True, timeout=2,
+            ).strip()
+            if out:
+                return out
+        except Exception:
+            pass
+    return "worker"
+
+
+def cmd_wg_claim(args):
+    """Claim an open workgraph demand (non-interactive)."""
+    import json
+    import sys
+    from hermes_cli.workgraph import claim_demand, read_demand
+
+    claimed_by = _worker_id_default(getattr(args, "claimed_by", None))
+    try:
+        record = claim_demand(
+            args.demand_id,
+            claimed_by=claimed_by,
+            force=getattr(args, "force", False),
+        )
+    except KeyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    except ValueError as exc:
+        # Already-claimed conflict. Surface current state for the worker to decide.
+        existing = read_demand(args.demand_id) or {}
+        print(f"error: {exc}", file=sys.stderr)
+        print(json.dumps({
+            "id": existing.get("id"),
+            "status": existing.get("status"),
+            "claimedBy": existing.get("claimedBy"),
+        }), file=sys.stderr)
+        sys.exit(3)
+    print(f"claimed {record['id']} as {record['claimedBy']}")
+
+
+def cmd_wg_resolve(args):
+    """Mark a workgraph demand as resolved (non-interactive)."""
+    import sys
+    from hermes_cli.workgraph import read_demand, resolve_demand
+
+    resolved_by = _worker_id_default(getattr(args, "resolved_by", None))
+    tokens = getattr(args, "resolution", None) or []
+    resolution = " ".join(tokens).strip() or None
+
+    if not read_demand(args.demand_id):
+        print(f"error: demand not found: {args.demand_id}", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        record = resolve_demand(
+            args.demand_id,
+            resolved_by=resolved_by,
+            resolution=resolution,
+        )
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(3)
+    print(f"resolved {record['id']} by {record['resolvedBy']}")
+    if resolution:
+        print(f"  resolution: {resolution}")
+
+
+def cmd_wg_show(args):
+    """Print a workgraph demand as JSON."""
+    import json
+    import sys
+    from hermes_cli.workgraph import read_demand
+
+    record = read_demand(args.demand_id)
+    if not record:
+        print(f"error: demand not found: {args.demand_id}", file=sys.stderr)
+        sys.exit(2)
+    print(json.dumps(record, indent=2))
+
+
+def cmd_wg_create(args):
+    """Create a new workgraph demand (non-interactive)."""
+    import sys
+    from hermes_cli.workgraph import create_demand
+
+    brief_tokens = getattr(args, "brief", None) or []
+    brief = " ".join(brief_tokens).strip()
+    if not brief:
+        print("error: brief required (pass as trailing args)", file=sys.stderr)
+        sys.exit(2)
+    tags = None
+    if getattr(args, "tags", None):
+        tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+    record = create_demand(
+        brief=brief,
+        from_id=_worker_id_default(None),
+        tags=tags,
+        notes=getattr(args, "notes", None),
+        repo=getattr(args, "repo", None),
+        parent_id=getattr(args, "parent", None),
+    )
+    print(f"created {record['id']}")
+    print(f"  brief: {record['brief']}")
+    print(f"  repo:  {record.get('repo')}")
+    if record.get("parentId"):
+        print(f"  parent: {record['parentId']}")
+
+
+def cmd_wg_split(args):
+    """Create a child demand under an existing parent (non-interactive)."""
+    import sys
+    from hermes_cli.workgraph import read_demand, split_demand
+
+    brief_tokens = getattr(args, "brief", None) or []
+    brief = " ".join(brief_tokens).strip()
+    if not brief:
+        print("error: brief required (pass as trailing args)", file=sys.stderr)
+        sys.exit(2)
+    if not read_demand(args.parent_id):
+        print(f"error: parent demand not found: {args.parent_id}", file=sys.stderr)
+        sys.exit(2)
+    depends_on = None
+    if getattr(args, "depends_on", None):
+        depends_on = [d.strip() for d in args.depends_on.split(",") if d.strip()]
+    try:
+        record = split_demand(
+            args.parent_id,
+            brief=brief,
+            from_id=_worker_id_default(None),
+            depends_on=depends_on,
+            repo=getattr(args, "repo", None),
+        )
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(3)
+    print(f"created {record['id']} (child of {args.parent_id})")
+    print(f"  brief: {record['brief']}")
+    print(f"  repo:  {record.get('repo')}")
+    if record.get("dependsOn"):
+        print(f"  deps:  {', '.join(record['dependsOn'])}")
+
+
+def cmd_wg_status(args):
+    """Unified live view of workers × demands × swarm.
+
+    Joins three sources of truth into a single snapshot:
+      - tmux (which `wts-*` sessions are actually alive)
+      - `~/.pi/agent/workgraph/sessions/*.json` (wts session snapshots)
+      - workgraph demands (claim / resolution state)
+
+    Also shows runnable demands that are waiting for a worker, and the
+    current swarm toggle / cap / headroom.
+    """
+    import json
+    import os
+    import pathlib
+    import subprocess
+    from hermes_cli.workgraph import (
+        list_demands,
+        load_swarm_state,
+        runnable_demands,
+    )
+
+    # ---- live tmux sessions
+    live: set[str] = set()
+    for sock in ("vm", None):
+        cmd = ["tmux"] + (["-L", sock] if sock else []) + ["list-sessions", "-F", "#S"]
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=2)
+            for line in out.splitlines():
+                s = line.strip()
+                if s.startswith("wts-"):
+                    live.add(s)
+        except Exception:
+            pass
+
+    # ---- wts session snapshots
+    snap_dir = pathlib.Path.home() / ".pi/agent/workgraph/sessions"
+    snapshots: dict[str, dict] = {}
+    if snap_dir.exists():
+        for p in snap_dir.glob("*.json"):
+            try:
+                s = json.loads(p.read_text())
+                snapshots[s.get("id", p.stem)] = s
+            except Exception:
+                pass
+
+    # ---- demands indexed by claimant
+    demands = list_demands()
+    claimed_by_worker: dict[str, list[dict]] = {}
+    for d in demands:
+        cb = d.get("claimedBy") or ""
+        if d.get("status") == "claimed":
+            claimed_by_worker.setdefault(cb, []).append(d)
+    runnable = runnable_demands(demands)
+
+    # ---- swarm state
+    swarm = load_swarm_state()
+    live_count = len(live)
+    cap = int(swarm.get("cap") or 0)
+    headroom = max(0, cap - live_count) if cap else 0
+
+    show_all = bool(getattr(args, "all", False))
+
+    # -------- print ---------------------------------------------------
+    print(f"Swarm: enabled={swarm.get('enabled')} cap={cap} live={live_count} headroom={headroom}")
+    if swarm.get("enabled") and headroom == 0 and cap:
+        print(f"  ⚠ fleet saturated (live={live_count} ≥ cap={cap}) — no new spawns will occur")
+    print("")
+
+    # Active workers section: any worker that is either alive in tmux
+    # OR has a non-pending claim on a demand. Stale snapshots are hidden
+    # unless --all is passed.
+    active_workers = set()
+    for w in live:
+        active_workers.add(w)
+    for w, ds in claimed_by_worker.items():
+        # hide pending-* placeholders (spawner reservations)
+        if not w.startswith("pending-"):
+            active_workers.add(w)
+    if show_all:
+        active_workers |= set(snapshots.keys())
+
+    print("Workers:")
+    if not active_workers:
+        print("  (none)")
+    else:
+        hdr = "  %-34s %-5s %-10s %-26s %s" % ("worker", "tmux", "snapshot", "demand", "brief")
+        print(hdr)
+        print("  " + "-" * (len(hdr) - 2))
+        for w in sorted(active_workers):
+            snap = snapshots.get(w, {})
+            tmux_alive = "alive" if w in live else "gone"
+            snap_status = snap.get("status", "-")
+            ds = claimed_by_worker.get(w, [])
+            if ds:
+                for d in ds:
+                    brief = (d.get("brief") or "")[:55]
+                    print("  %-34s %-5s %-10s %-26s %s" % (w, tmux_alive, snap_status, d["id"], brief))
+            else:
+                title = (snap.get("title") or "-")[:55]
+                print("  %-34s %-5s %-10s %-26s %s" % (w, tmux_alive, snap_status, "-", title))
+    print("")
+
+    # Pending-claim placeholders (spawner has reserved, worker hasn't promoted yet)
+    pending = [(w, ds) for w, ds in claimed_by_worker.items() if w.startswith("pending-")]
+    if pending:
+        print("Pending spawner claims (not yet promoted):")
+        for w, ds in pending:
+            for d in ds:
+                print("  %-34s %-26s %s" % (w, d["id"], (d["brief"] or "")[:60]))
+        print("")
+
+    # Runnable (open, deps satisfied, unclaimed) demands waiting for a worker
+    print("Runnable demands (waiting for a worker):")
+    if not runnable:
+        print("  (none)")
+    else:
+        for d in runnable:
+            print("  %-26s %s" % (d["id"], (d["brief"] or "")[:80]))
+    print("")
+
+    # Stale snapshots (snapshot exists, tmux dead, not holding a claim)
+    stale = [
+        w for w in snapshots
+        if w not in live and w not in claimed_by_worker and w.startswith("wts-")
+    ]
+    if stale and show_all:
+        print("Stale snapshots (tmux gone, no claim — safe to reap):")
+        for w in sorted(stale):
+            print("  %s" % w)
+    elif stale:
+        print(f"({len(stale)} stale snapshot(s); use --all to list, or `hermes wg-status --reap` to remove)")
+    print("")
+
+    if getattr(args, "reap", False):
+        removed = 0
+        for w in stale:
+            try:
+                (snap_dir / f"{w}.json").unlink()
+                removed += 1
+            except Exception:
+                pass
+        print(f"reaped {removed} stale snapshot(s)")
+
+
+def cmd_wg_teardown(args):
+    """Self-terminate the current worker: daemonize and run `wts rm`.
+
+    A worker cannot cleanly run `wts rm <self>` from inside its own tmux
+    session because step 2 of `wts rm` (kill-session) kills the script
+    before it reaches step 3 (remove worktree). We work around this by
+    double-forking into a detached process (`setsid`) that survives the
+    tmux session dying, sleeps briefly so the caller can return a clean
+    exit, then exec's `wts rm`.
+
+    SAFETY: before daemonizing we refuse to proceed if the worktree has
+    uncommitted changes or unpushed commits, because `wts rm` runs
+    `git checkout -f . && git clean -fd` which would destroy them. Pass
+    --force to bypass at your own risk.
+
+    WHAT GETS DELETED:
+      - the worker's tmux session (via `wts rm` → tmux kill-session)
+      - the worker's git worktree directory
+      - the worker's local branch (via `git worktree remove`)
+      - the workgraph session snapshot at
+          ~/.pi/agent/workgraph/sessions/wts-<name>.json
+
+    WHAT SURVIVES:
+      - the pi conversation jsonl at ~/.pi/agent/sessions/...  (we never
+        touch this path; it's the durable audit trail)
+      - the demand record at ~/agent/workgraph/demands/D-*.json
+      - any git commits that were already pushed to origin
+      - /tmp/hermes-wg-teardown-<name>.log (daemon output)
+
+    Usage from a worker's bash tool:
+        hermes wg-teardown
+        hermes wg-teardown --name <slug>      # override auto-detection
+        hermes wg-teardown --delay 5          # wait 5s before tearing down
+        hermes wg-teardown --dry-run          # print what it would do
+        hermes wg-teardown --force            # skip dirty/unpushed guard
+    """
+    import os
+    import pathlib
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # -------- figure out the worker's wts name + main repo -----------
+    name = getattr(args, "name", None)
+    main_repo: Path | None = None
+    cwd = Path(os.getcwd())
+    basename = cwd.name
+    gitfile = cwd / ".git"
+    if gitfile.is_file():
+        try:
+            # .git is "gitdir: /path/to/main/.git/worktrees/<name>"
+            content = gitfile.read_text().strip()
+            if content.startswith("gitdir:"):
+                wt_dir = Path(content.split(":", 1)[1].strip())
+                main_git_dir = wt_dir
+                # walk up past .git/worktrees/<name> → .git
+                while main_git_dir.name != ".git" and main_git_dir.parent != main_git_dir:
+                    main_git_dir = main_git_dir.parent
+                if main_git_dir.name == ".git":
+                    main_repo = main_git_dir.parent
+        except Exception:
+            pass
+
+    if not name and main_repo is not None:
+        main_repo_name = main_repo.name
+        if basename.startswith(main_repo_name + "-"):
+            name = basename[len(main_repo_name) + 1:]
+
+    if not name:
+        # 2. Fall back to tmux session name (wts-<slug>)
+        if os.environ.get("TMUX"):
+            try:
+                sess = subprocess.check_output(
+                    ["tmux", "display-message", "-p", "#S"],
+                    stderr=subprocess.DEVNULL, text=True, timeout=2,
+                ).strip()
+                if sess.startswith("wts-"):
+                    name = sess[len("wts-"):]
+            except Exception:
+                pass
+
+    if not name:
+        print(
+            "error: could not determine worker name from cwd, .git, or $TMUX. "
+            "Pass --name <slug> explicitly.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    delay = max(0, int(getattr(args, "delay", 3) or 3))
+    dry_run = bool(getattr(args, "dry_run", False))
+    force = bool(getattr(args, "force", False))
+
+    log_path = f"/tmp/hermes-wg-teardown-{name}.log"
+
+    # -------- safety guard: refuse to destroy unsaved work ------------
+    # Must run in the PARENT process so the error is visible to the
+    # worker's bash tool — once we daemonize, the worker sees exit 0 and
+    # moves on regardless.
+    def _git(*args_: str) -> tuple[int, str, str]:
+        try:
+            p = subprocess.run(
+                ["git", *args_],
+                cwd=str(cwd),
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+        except Exception as exc:
+            return 255, "", str(exc)
+
+    guard_errors: list[str] = []
+    in_git_worktree = False
+    rc, _, _ = _git("rev-parse", "--is-inside-work-tree")
+    if rc == 0:
+        in_git_worktree = True
+
+    if in_git_worktree and not force:
+        # (a) Tracked-file changes uncommitted? We intentionally ignore
+        # untracked files (`-uno`) because wts creates scaffolding
+        # (.claude/, .devenv/, .mcp.json) that isn't gitignored; blocking
+        # on those would prevent every legitimate teardown. A worker that
+        # creates NEW source files is expected to `git add` them as part
+        # of Step 3 — if they don't, the guard won't save them, but that's
+        # on the worker's git discipline, not ours.
+        rc, porcelain, _ = _git("status", "--porcelain", "-uno")
+        if rc == 0 and porcelain:
+            guard_errors.append(
+                "uncommitted changes to tracked files:\n  "
+                + porcelain.replace("\n", "\n  ")
+                + "\n  commit them first: git add -A && git commit -m '<msg>'"
+            )
+
+        # (b) Branch has an upstream and no unpushed commits?
+        rc_up, upstream, _ = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+        if rc_up != 0:
+            # No upstream set. If HEAD has ANY commits distinct from main,
+            # that's suspect. Also: if the branch itself has commits that
+            # aren't in any remote, definitely unsaved.
+            rc_br, branch, _ = _git("rev-parse", "--abbrev-ref", "HEAD")
+            rc_any, any_remote, _ = _git("branch", "-r", "--contains", "HEAD")
+            if rc_any == 0 and not any_remote.strip():
+                guard_errors.append(
+                    f"branch '{branch}' has no upstream and HEAD is not on any remote.\n"
+                    f"  push it first: git push -u origin HEAD"
+                )
+        else:
+            rc_log, unpushed, _ = _git("log", "@{u}..HEAD", "--oneline")
+            if rc_log == 0 and unpushed:
+                count = len(unpushed.splitlines())
+                guard_errors.append(
+                    f"{count} unpushed commit(s) on top of {upstream}:\n  "
+                    + unpushed.replace("\n", "\n  ")
+                    + "\n  push them first: git push"
+                )
+
+    if guard_errors:
+        print(f"refusing to teardown worker '{name}':", file=sys.stderr)
+        for err in guard_errors:
+            print(f"\n  • {err}", file=sys.stderr)
+        print(
+            "\nResolve the issues above (commit, push, or discard) and retry,\n"
+            "or pass --force to tear down anyway (destroys the unsaved work).",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+
+    if dry_run:
+        print(f"would teardown worker: {name}")
+        print(f"  delay:   {delay}s")
+        print(f"  log:     {log_path}")
+        print(f"  cmd:     wts rm {name}")
+        print(f"  force:   {force}")
+        print(f"  guard:   {'passed' if not guard_errors else 'FAILED'}")
+        return
+
+    print(f"scheduling teardown of worker '{name}' in {delay}s (log: {log_path})")
+
+    # -------- double-fork daemon --------------------------------------
+    # First fork: parent returns to the worker's bash immediately.
+    pid = os.fork()
+    if pid > 0:
+        return  # parent: exit cleanly so worker bash gets exit 0
+
+    # Child: detach from the controlling tty / tmux session.
+    try:
+        os.setsid()
+    except Exception:
+        pass
+
+    # Second fork: ensures we can never re-acquire a tty.
+    pid2 = os.fork()
+    if pid2 > 0:
+        os._exit(0)
+
+    # Grandchild: redirect stdio to log, then sleep + exec wts rm.
+    try:
+        import time
+        with open(log_path, "a", buffering=1) as log:
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+            with open(os.devnull, "rb") as devnull:
+                os.dup2(devnull.fileno(), 0)
+            # `wts rm <name>` derives the worktree path as ${ROOT}-${name}
+            # where ROOT defaults to $(pwd). If we are still inside the
+            # worktree, this expands to <worktree>-<name> — wrong! Chdir to
+            # the main repo (or at minimum, its parent) and set WTS_ROOT so
+            # wts reconstructs the correct worktree path.
+            if main_repo is not None and main_repo.is_dir():
+                try:
+                    os.chdir(str(main_repo))
+                    os.environ["WTS_ROOT"] = str(main_repo)
+                except Exception:
+                    pass
+            print(f"[wg-teardown] name={name} pid={os.getpid()} cwd={os.getcwd()} WTS_ROOT={os.environ.get('WTS_ROOT','(unset)')}", flush=True)
+            time.sleep(delay)
+            # Remove the WORKGRAPH SNAPSHOT (tracking metadata), not the
+            # pi session jsonl log. Different path, different purpose:
+            #   snapshot  : ~/.pi/agent/workgraph/sessions/wts-<name>.json
+            #                — small JSON tracking status, cwd, branch, etc.
+            #                  `wg-status` reads this; safe to delete because
+            #                  the permanent history lives on the demand
+            #                  record via claimedBy / resolvedBy.
+            #   pi log    : ~/.pi/agent/sessions/--<cwd-hash>--/<ts>_<uuid>.jsonl
+            #                — full tool-call history; audit trail for
+            #                  evidence-scraping later. NEVER touched here.
+            snap = Path.home() / ".pi/agent/workgraph/sessions" / f"wts-{name}.json"
+            try:
+                if snap.exists():
+                    snap.unlink()
+                    print(f"[wg-teardown] removed stale snapshot {snap}", flush=True)
+            except Exception as exc:
+                print(f"[wg-teardown] warn: could not remove {snap}: {exc}", flush=True)
+            # Remove from the swarm's tracked-worker set so its slot frees
+            # up without waiting for lazy-reap in count_live_wts_sessions.
+            try:
+                from hermes_cli.workgraph import unregister_spawned_worker
+                unregister_spawned_worker(f"wts-{name}")
+                print(f"[wg-teardown] untracked wts-{name} from swarm fleet", flush=True)
+            except Exception as exc:
+                print(f"[wg-teardown] warn: could not untrack: {exc}", flush=True)
+            print(f"[wg-teardown] running: wts rm {name}", flush=True)
+            os.execvp("wts", ["wts", "rm", name])
+    except Exception as exc:
+        try:
+            with open(log_path, "a") as log:
+                log.write(f"[wg-teardown] FATAL: {exc}\n")
+        except Exception:
+            pass
+        os._exit(1)
+
+
 def main():
     """Main entry point for hermes CLI."""
     parser = argparse.ArgumentParser(
@@ -6451,6 +7021,114 @@ Examples:
         help="Filter by component: gateway, agent, tools, cli, cron",
     )
     logs_parser.set_defaults(func=cmd_logs)
+
+    # =========================================================================
+    # Workgraph non-interactive subcommands
+    # =========================================================================
+    # These let a spawned worker (running `pi`, not the hermes REPL) mutate
+    # workgraph state from its bash tool. Slash commands like /wg-claim are
+    # only registered inside the hermes REPL; this is the CLI equivalent.
+
+    wg_claim_parser = subparsers.add_parser(
+        "wg-claim",
+        help="Claim an open workgraph demand for the current session",
+        description="Mark a demand as claimed. Used by workers to take ownership of their assigned demand.",
+    )
+    wg_claim_parser.add_argument("demand_id", help="Demand id, e.g. D-1776431802454278764")
+    wg_claim_parser.add_argument("--as", dest="claimed_by", default=None,
+        help="Claimer id (default: $HERMES_WORKER_ID or the current tmux session name)")
+    wg_claim_parser.add_argument("--force", action="store_true",
+        help="Steal the claim even if the demand is already claimed")
+    wg_claim_parser.set_defaults(func=cmd_wg_claim)
+
+    wg_resolve_parser = subparsers.add_parser(
+        "wg-resolve",
+        help="Mark a workgraph demand as resolved",
+        description="Transition a demand to resolved. Used by workers when they finish their task.",
+    )
+    wg_resolve_parser.add_argument("demand_id", help="Demand id, e.g. D-1776431802454278764")
+    wg_resolve_parser.add_argument("resolution", nargs="*",
+        help="Resolution summary (remaining tokens are joined with spaces)")
+    wg_resolve_parser.add_argument("--as", dest="resolved_by", default=None,
+        help="Resolver id (default: $HERMES_WORKER_ID or the current tmux session name)")
+    wg_resolve_parser.set_defaults(func=cmd_wg_resolve)
+
+    wg_show_parser = subparsers.add_parser(
+        "wg-show",
+        help="Print a workgraph demand as JSON",
+    )
+    wg_show_parser.add_argument("demand_id")
+    wg_show_parser.set_defaults(func=cmd_wg_show)
+
+    wg_create_parser = subparsers.add_parser(
+        "wg-create",
+        help="Create a new workgraph demand",
+        description=(
+            "Create a standalone demand. Target repo defaults to "
+            "$HERMES_DEFAULT_REPO or 'shoreline'; override with --repo."
+        ),
+    )
+    wg_create_parser.add_argument("brief", nargs="+",
+        help="Demand brief (joined with spaces)")
+    wg_create_parser.add_argument("--repo", default=None,
+        help="Target repo (worker will worktree <repo> when spawned)")
+    wg_create_parser.add_argument("--parent", default=None, metavar="D-<id>",
+        help="Optional parent demand id")
+    wg_create_parser.add_argument("--tags", default=None,
+        help="Comma-separated tags")
+    wg_create_parser.add_argument("--notes", default=None)
+    wg_create_parser.set_defaults(func=cmd_wg_create)
+
+    wg_split_parser = subparsers.add_parser(
+        "wg-split",
+        help="Create a child demand under an existing parent",
+        description=(
+            "Create a child of an existing demand. Child inherits the parent's "
+            "repo unless --repo overrides."
+        ),
+    )
+    wg_split_parser.add_argument("parent_id", metavar="D-<parent>")
+    wg_split_parser.add_argument("brief", nargs="+",
+        help="Child brief (joined with spaces)")
+    wg_split_parser.add_argument("--repo", default=None,
+        help="Override inherited repo")
+    wg_split_parser.add_argument("--depends-on", default=None,
+        help="Comma-separated demand ids this child depends on")
+    wg_split_parser.set_defaults(func=cmd_wg_split)
+
+    wg_teardown_parser = subparsers.add_parser(
+        "wg-teardown",
+        help="Self-terminate the current worker (tmux + worktree + branch)",
+        description=(
+            "Schedule `wts rm <self>` in a detached subprocess. Used by a "
+            "worker after `hermes wg-resolve` to free its swarm slot. The "
+            "teardown survives tmux kill-session via double-fork + setsid."
+        ),
+    )
+    wg_teardown_parser.add_argument("--name", default=None,
+        help="Override auto-detected worker name")
+    wg_teardown_parser.add_argument("--delay", type=int, default=3,
+        help="Seconds to wait before tearing down (default: 3)")
+    wg_teardown_parser.add_argument("--dry-run", action="store_true",
+        help="Print the plan without executing")
+    wg_teardown_parser.add_argument("--force", action="store_true",
+        help="Bypass the dirty/unpushed guard (DESTROYS uncommitted work)")
+    wg_teardown_parser.set_defaults(func=cmd_wg_teardown)
+
+    wg_status_parser = subparsers.add_parser(
+        "wg-status",
+        help="Live view of workers × demands × swarm",
+        description=(
+            "Shows which wts workers are alive, what demand each is working on, "
+            "which demands are runnable, and the swarm toggle/cap/headroom. "
+            "Joins tmux, workgraph snapshots, and demand records."
+        ),
+    )
+    wg_status_parser.add_argument("--all", action="store_true",
+        help="Also show stale snapshots of workers whose tmux is gone")
+    wg_status_parser.add_argument("--reap", action="store_true",
+        help="Remove stale snapshot files for workers with no tmux and no claim")
+    wg_status_parser.set_defaults(func=cmd_wg_status)
 
     # =========================================================================
     # Parse and execute

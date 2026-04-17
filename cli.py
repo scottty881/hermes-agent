@@ -1783,6 +1783,12 @@ class HermesCLI:
         self._smart_model_routing = CLI_CONFIG.get("smart_model_routing", {}) or {}
         self._active_agent_route_signature = None
 
+        # Workgraph ambient publishing state
+        self._workgraph_task = None
+        self._workgraph_last_progress = None
+        self._workgraph_blocked_reason = None
+        self._workgraph_status = "starting"
+
         # Agent will be initialized on first use
         self.agent: Optional[AIAgent] = None
         self._app = None  # prompt_toolkit Application (set in run())
@@ -4136,6 +4142,13 @@ class HermesCLI:
         self._pending_title = None
         self._resumed = False
 
+        # Reset workgraph ambient state for new session
+        self._workgraph_task = None
+        self._workgraph_last_progress = None
+        self._workgraph_blocked_reason = None
+        self._workgraph_status = "starting"
+        self._publish_workgraph_snapshot_safe(status="waiting")
+
         if self.agent:
             self.agent.session_id = self.session_id
             self.agent.session_start = self.session_start
@@ -5590,6 +5603,50 @@ class HermesCLI:
                         print(f"  {status} {p['name']}{version}{detail}{error}")
             except Exception as e:
                 print(f"Plugin system error: {e}")
+        elif canonical == "workgraph":
+            self._handle_workgraph_command()
+        elif canonical == "workgraph-attention":
+            self._handle_workgraph_attention_command()
+        elif canonical == "workgraph-context":
+            self._handle_workgraph_context_command(cmd_original)
+        elif canonical == "wg-task":
+            self._handle_wg_task_command(cmd_original)
+        elif canonical == "wg-progress":
+            self._handle_wg_progress_command(cmd_original)
+        elif canonical == "wg-working":
+            self._handle_wg_status_command("working", cmd_original)
+        elif canonical == "wg-waiting":
+            self._handle_wg_status_command("waiting", cmd_original)
+        elif canonical == "wg-blocked":
+            self._handle_wg_blocked_command(cmd_original)
+        elif canonical == "wg-done":
+            self._handle_wg_status_command("done", cmd_original)
+        elif canonical == "wg-publish":
+            self._handle_wg_publish_command()
+        elif canonical == "wg-intent":
+            self._handle_wg_intent_command(cmd_original)
+        elif canonical == "wg-produced":
+            self._handle_wg_produced_command(cmd_original)
+        elif canonical == "wg-artifacts":
+            self._handle_wg_artifacts_command(cmd_original)
+        elif canonical == "wg-demand":
+            self._handle_wg_demand_command(cmd_original)
+        elif canonical == "wg-claim":
+            self._handle_wg_claim_command(cmd_original)
+        elif canonical == "wg-resolve":
+            self._handle_wg_resolve_command(cmd_original)
+        elif canonical == "wg-done-check":
+            self._handle_wg_done_check_command(cmd_original)
+        elif canonical == "wg-spawn":
+            self._handle_wg_spawn_command(cmd_original)
+        elif canonical == "wg-swarm":
+            self._handle_wg_swarm_command(cmd_original)
+        elif canonical == "wg-decompose":
+            self._handle_wg_decompose_command(cmd_original)
+        elif canonical == "wg-send":
+            self._handle_wg_send_command(cmd_original)
+        elif canonical == "wg-inbox":
+            self._handle_wg_inbox_command(cmd_original)
         elif canonical == "rollback":
             self._handle_rollback_command(cmd_original)
         elif canonical == "snapshot":
@@ -6492,6 +6549,1068 @@ class HermesCLI:
 
         args = SimpleNamespace(lines=200, expire=7, local=False)
         run_debug_share(args)
+
+    def _gather_workgraph_snapshots(self):
+        from hermes_cli.workgraph import list_snapshots
+        try:
+            from hermes_cli.workgraph_crawler import crawl_pi_snapshots, merge_snapshots
+
+            published = list_snapshots()
+            crawled = crawl_pi_snapshots()
+            return merge_snapshots(published, crawled)
+        except Exception:
+            return list_snapshots()
+
+    def _resolve_workgraph_ref(self, ref: str):
+        """Resolve '#N', 'N', or a session id to a snapshot. Returns None if not found."""
+        from hermes_cli.workgraph import ordered_snapshots
+
+        ref = (ref or "").strip()
+        snapshots = self._gather_workgraph_snapshots()
+        ordered = ordered_snapshots([s for s in snapshots])
+        if not ref:
+            return None
+        # Numeric reference (#N or N)
+        numeric = ref.lstrip("#")
+        if numeric.isdigit():
+            idx = int(numeric)
+            if 1 <= idx <= len(ordered):
+                return ordered[idx - 1]
+            return None
+        # Exact id match
+        for s in snapshots:
+            if s.id == ref:
+                return s
+        return None
+
+    def _handle_workgraph_command(self):
+        """Handle /workgraph — show shared workgraph snapshots + summary."""
+        try:
+            from hermes_cli.workgraph import (
+                WORKGRAPH_ROOT,
+                render_snapshot_table,
+                derive_attention,
+                _summary_line,
+                current_snapshot_id,
+            )
+
+            snapshots = self._gather_workgraph_snapshots()
+            self_id = current_snapshot_id()
+            visible = [s for s in snapshots if s.id != self_id]
+            print(f"Workgraph root: {WORKGRAPH_ROOT}")
+            counts = {k: len(v) for k, v in derive_attention(visible).items()}
+            print(f"Summary: {_summary_line(counts)}")
+            if self_id:
+                print(f"(self: {self_id} hidden; {len(snapshots) - len(visible)} hidden)")
+            for line in render_snapshot_table(visible):
+                print(line)
+            print(f"\nLoaded {len(visible)} workgraph session(s) (of {len(snapshots)} total).")
+        except Exception as e:
+            print(f"Workgraph error: {e}")
+
+    def _handle_workgraph_attention_command(self):
+        """Handle /workgraph-attention — derived attention buckets."""
+        try:
+            from hermes_cli.workgraph import (
+                render_attention,
+                current_snapshot_id,
+            )
+
+            snapshots = self._gather_workgraph_snapshots()
+            self_id = current_snapshot_id()
+            visible = [s for s in snapshots if s.id != self_id]
+            for line in render_attention(visible):
+                print(line)
+        except Exception as e:
+            print(f"Workgraph attention error: {e}")
+
+    def _handle_workgraph_context_command(self, command: str):
+        """Handle /workgraph-context <#N|session-id>."""
+        parts = command.split(None, 1)
+        ref = parts[1].strip() if len(parts) > 1 else ""
+        if not ref:
+            print("Usage: /workgraph-context <#N|session-id>")
+            return
+        try:
+            from hermes_cli.workgraph import render_context
+
+            snapshot = self._resolve_workgraph_ref(ref)
+            if not snapshot:
+                print(f"No workgraph session found: {ref}")
+                return
+            for line in render_context(snapshot):
+                print(line)
+        except Exception as e:
+            print(f"Workgraph context error: {e}")
+
+    def _get_workgraph_state(self):
+        if not hasattr(self, "_workgraph_task"):
+            self._workgraph_task = None
+            self._workgraph_last_progress = None
+            self._workgraph_blocked_reason = None
+            self._workgraph_status = "waiting"
+        return {
+            "task": self._workgraph_task,
+            "last_progress": self._workgraph_last_progress,
+            "blocked_reason": self._workgraph_blocked_reason,
+            "status": self._workgraph_status,
+        }
+
+    def _publish_workgraph_snapshot_safe(self, **overrides):
+        try:
+            if overrides:
+                for key in ("status", "task", "last_progress", "blocked_reason"):
+                    if key in overrides and overrides[key] is not None:
+                        setattr(self, f"_workgraph_{key}" if key != "last_progress" else "_workgraph_last_progress", overrides[key])
+            self._publish_workgraph_snapshot()
+        except Exception:
+            pass
+
+    def _publish_workgraph_snapshot(self):
+        state = self._get_workgraph_state()
+        try:
+            from hermes_cli.workgraph import publish_cli_snapshot
+
+            title = None
+            if self._session_db:
+                title = self._session_db.get_session_title(self.session_id)
+            title = title or getattr(self, "_pending_title", None) or f"hermes-{self.session_id[:8]}"
+            cwd = os.getenv("TERMINAL_CWD") or os.getcwd()
+            return publish_cli_snapshot(
+                session_id=self.session_id,
+                title=title,
+                task=state["task"],
+                status=state["status"],
+                last_progress=state["last_progress"],
+                blocked_reason=state["blocked_reason"],
+                cwd=cwd,
+            )
+        except Exception as e:
+            print(f"Workgraph publish error: {e}")
+            return None
+
+    def _handle_wg_task_command(self, command: str):
+        parts = command.split(None, 1)
+        value = parts[1].strip() if len(parts) > 1 else ""
+        if not value:
+            print("Usage: /wg-task <summary>")
+            return
+        self._get_workgraph_state()
+        self._workgraph_task = value
+        self._publish_workgraph_snapshot()
+        print("Workgraph task updated.")
+
+    def _handle_wg_progress_command(self, command: str):
+        parts = command.split(None, 1)
+        value = parts[1].strip() if len(parts) > 1 else ""
+        if not value:
+            print("Usage: /wg-progress <message>")
+            return
+        self._get_workgraph_state()
+        self._workgraph_last_progress = value
+        self._publish_workgraph_snapshot()
+        print("Workgraph progress updated.")
+
+    def _handle_wg_status_command(self, status: str, command: str):
+        parts = command.split(None, 1)
+        value = parts[1].strip() if len(parts) > 1 else ""
+        self._get_workgraph_state()
+        self._workgraph_status = status
+        if value:
+            self._workgraph_last_progress = value
+        if status != "blocked":
+            self._workgraph_blocked_reason = None
+        self._publish_workgraph_snapshot()
+        print(f"Workgraph status: {status}")
+
+    def _handle_wg_blocked_command(self, command: str):
+        parts = command.split(None, 1)
+        value = parts[1].strip() if len(parts) > 1 else ""
+        if not value:
+            print("Usage: /wg-blocked <reason>")
+            return
+        self._get_workgraph_state()
+        self._workgraph_status = "blocked"
+        self._workgraph_blocked_reason = value
+        self._workgraph_last_progress = value
+        self._publish_workgraph_snapshot()
+        print("Workgraph status: blocked")
+
+    def _handle_wg_publish_command(self):
+        snapshot = self._publish_workgraph_snapshot()
+        if snapshot is not None:
+            print(f"Published {snapshot.id}")
+
+    def _handle_wg_demand_command(self, command: str):
+        """/wg-demand <subcommand> [options] [value] — manage demands."""
+        from hermes_cli.workgraph import (
+            create_demand,
+            current_snapshot_id,
+            list_demands,
+            read_demand,
+            release_demand,
+            render_demand_table,
+            render_demand_tree,
+            split_demand,
+        )
+
+        tokens = command.split()
+        if len(tokens) < 2:
+            sub = "list"
+            rest_tokens: list[str] = []
+        else:
+            sub = tokens[1].strip().lower()
+            rest_tokens = tokens[2:]
+
+        # Pull flag values out; keep remaining as the brief / id.
+        parent_id: str | None = None
+        depends_on: list[str] = []
+        repo: str | None = None
+        pruned: list[str] = []
+        i = 0
+        while i < len(rest_tokens):
+            tok = rest_tokens[i]
+            if tok == "--parent":
+                if i + 1 >= len(rest_tokens):
+                    print("--parent requires a demand id")
+                    return
+                parent_id = rest_tokens[i + 1]
+                i += 2
+                continue
+            if tok == "--after":
+                if i + 1 >= len(rest_tokens):
+                    print("--after requires a comma-separated list of demand ids")
+                    return
+                depends_on = [d.strip() for d in rest_tokens[i + 1].split(",") if d.strip()]
+                i += 2
+                continue
+            if tok == "--repo":
+                if i + 1 >= len(rest_tokens):
+                    print("--repo requires a repo name (e.g. shoreline, hermes-agent)")
+                    return
+                repo = rest_tokens[i + 1].strip()
+                i += 2
+                continue
+            pruned.append(tok)
+            i += 1
+        rest = " ".join(pruned).strip()
+
+        if sub in ("list", "ls"):
+            for line in render_demand_table(list_demands()):
+                print(line)
+            return
+
+        if sub == "tree":
+            for line in render_demand_tree(list_demands()):
+                print(line)
+            return
+
+        if sub == "add":
+            if not rest:
+                print("Usage: /wg-demand add [--parent D-X] [--after D-A,D-B] [--repo <name>] <brief>")
+                return
+            record = create_demand(
+                brief=rest,
+                from_id=current_snapshot_id(),
+                parent_id=parent_id,
+                depends_on=depends_on or None,
+                repo=repo,
+            )
+            print(f"Created demand {record['id']}: {record['brief']}")
+            print(f"  repo: {record.get('repo')}")
+            if record.get("parentId"):
+                print(f"  parent: {record['parentId']}")
+            if record.get("dependsOn"):
+                print(f"  depends on: {', '.join(record['dependsOn'])}")
+            print(f"  claim with: /wg-claim {record['id']}")
+            return
+
+        if sub == "split":
+            if not rest:
+                print("Usage: /wg-demand split <parent-id> <brief>")
+                return
+            parts = rest.split(None, 1)
+            if len(parts) < 2:
+                print("Usage: /wg-demand split <parent-id> [--repo <name>] <brief>")
+                return
+            parent, brief = parts
+            try:
+                record = split_demand(
+                    parent.strip(),
+                    brief=brief.strip(),
+                    from_id=current_snapshot_id(),
+                    depends_on=depends_on or None,
+                    repo=repo,
+                )
+            except KeyError:
+                print(f"No demand found: {parent.strip()}")
+                return
+            print(f"Created child {record['id']} under {record['parentId']}: {record['brief']}")
+            if record.get("dependsOn"):
+                print(f"  depends on: {', '.join(record['dependsOn'])}")
+            return
+
+        if sub == "show":
+            if not rest:
+                print("Usage: /wg-demand show <demand-id>")
+                return
+            record = read_demand(rest)
+            if not record:
+                print(f"No demand found: {rest}")
+                return
+            for k in (
+                "id", "brief", "status", "createdBy", "createdAt",
+                "parentId", "dependsOn",
+                "claimedBy", "claimedAt",
+                "resolvedBy", "resolvedAt", "resolution",
+            ):
+                v = record.get(k)
+                if v is not None and v != []:
+                    print(f"{k}: {v}")
+            if record.get("tags"):
+                print("tags: " + ", ".join(record["tags"]))
+            if record.get("notes"):
+                print(f"notes: {record['notes']}")
+            return
+
+        if sub == "release":
+            if not rest:
+                print("Usage: /wg-demand release <demand-id>")
+                return
+            try:
+                record = release_demand(rest)
+            except KeyError:
+                print(f"No demand found: {rest}")
+                return
+            print(f"Released demand {record['id']} (status={record['status']})")
+            return
+
+        print("Usage: /wg-demand <subcommand> [options] [value]")
+        print("  add [--parent D-X] [--after D-A,D-B] <brief>")
+        print("  split <parent-id> [--after D-A,D-B] <brief>")
+        print("  list | ls         List demands")
+        print("  tree              Tree view with rollup")
+        print("  show <id>         Show a demand")
+        print("  release <id>      Release a claim on a demand")
+
+    def _handle_wg_claim_command(self, command: str):
+        """/wg-claim <demand-id> — claim a demand for this session.
+
+        Side effects:
+          - Records the demand id on the session snapshot (claim field).
+          - Seeds intent.goal from the demand brief if not already set.
+          - Seeds workgraph task (manual task) if not already set.
+        """
+        from hermes_cli.workgraph import (
+            SessionIntent,
+            claim_demand,
+            current_snapshot_id,
+            read_snapshot,
+            set_session_claim,
+            update_intent,
+        )
+
+        parts = command.split(None, 1)
+        demand_id = parts[1].strip() if len(parts) > 1 else ""
+        if not demand_id:
+            print("Usage: /wg-claim <demand-id>")
+            return
+        self._publish_workgraph_snapshot_safe()
+        claimed_by = current_snapshot_id()
+        if not claimed_by:
+            print("No tmux session detected; cannot bind a claim to this session.")
+            return
+        try:
+            record = claim_demand(demand_id, claimed_by=claimed_by)
+        except KeyError:
+            print(f"No demand found: {demand_id}")
+            return
+        except ValueError as e:
+            print(f"Cannot claim: {e}")
+            return
+
+        # Stamp claim on snapshot
+        set_session_claim(claimed_by, record["id"])
+
+        # Seed workgraph task if not set
+        if not getattr(self, "_workgraph_task", None):
+            self._get_workgraph_state()
+            self._workgraph_task = record["brief"]
+            self._publish_workgraph_snapshot_safe()
+
+        # Seed intent.goal if not already set
+        def _seed(intent: SessionIntent) -> SessionIntent:
+            if not intent.goal:
+                intent.goal = record["brief"]
+            return intent
+
+        update_intent(claimed_by, _seed)
+
+        print(f"Claimed {record['id']} as {claimed_by}")
+        print(f"  brief: {record['brief']}")
+        print("  seeded intent.goal and workgraph task (if previously empty)")
+
+    def _handle_wg_resolve_command(self, command: str):
+        """/wg-resolve <demand-id> [resolution] — mark a demand as resolved.
+
+        If the current session is the one that claimed it, also clear the
+        snapshot claim and transition status toward 'done'.
+        """
+        from hermes_cli.workgraph import (
+            current_snapshot_id,
+            read_snapshot,
+            resolve_demand,
+            set_session_claim,
+        )
+
+        parts = command.split(None, 2)
+        if len(parts) < 2:
+            print("Usage: /wg-resolve <demand-id> [resolution]")
+            return
+        demand_id = parts[1].strip()
+        resolution = parts[2].strip() if len(parts) > 2 else None
+        self._publish_workgraph_snapshot_safe()
+        resolved_by = current_snapshot_id() or "hermes"
+        try:
+            record = resolve_demand(demand_id, resolved_by=resolved_by, resolution=resolution)
+        except KeyError:
+            print(f"No demand found: {demand_id}")
+            return
+        print(f"Resolved {record['id']} by {resolved_by}")
+        if resolution:
+            print(f"  resolution: {resolution}")
+
+        # If this session held the claim, clear it and suggest done transition
+        sid = current_snapshot_id()
+        if sid:
+            snap = read_snapshot(sid)
+            if snap and snap.claim == record["id"]:
+                set_session_claim(sid, None)
+                self._get_workgraph_state()
+                self._workgraph_status = "done"
+                if resolution:
+                    self._workgraph_last_progress = resolution
+                self._publish_workgraph_snapshot_safe()
+                print("  cleared session claim and marked status=done")
+
+    def _handle_wg_decompose_command(self, command: str):
+        """/wg-decompose [demand-id] [--from-brief TXT] [--notes TXT] [--dry-run] [--confirm] [--force] [--model ID] [--repo NAME]
+
+        LLM-driven decomposer. Plans tickets + dependencies, shows the plan,
+        then creates them as children of the parent demand. All children
+        inherit the parent's target repo unless --repo overrides.
+        """
+        from hermes_cli.workgraph_decomposer import run_decompose
+
+        tokens = command.split()[1:]
+        demand_id: str | None = None
+        from_brief: str | None = None
+        from_linear: str | None = None
+        linear_states: tuple[str, ...] | None = None
+        notes: str | None = None
+        model: str | None = None
+        provider: str | None = None
+        repo: str | None = None
+        dry_run = False
+        confirm = False
+        force = False
+
+        single_value_flags = {"--model", "--provider", "--from-linear", "--states", "--repo"}
+        greedy_flags = {"--from-brief", "--brief", "--notes"}
+        all_flags = {"--dry-run", "--confirm", "--force"} | single_value_flags | greedy_flags
+
+        def _is_flag(tok: str) -> bool:
+            return tok in all_flags
+
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--dry-run":
+                dry_run = True
+                i += 1
+                continue
+            if tok == "--confirm":
+                confirm = True
+                i += 1
+                continue
+            if tok == "--force":
+                force = True
+                i += 1
+                continue
+            if tok in greedy_flags:
+                # consume tokens until the next flag or EOL, stripping outer quotes
+                j = i + 1
+                collected: list[str] = []
+                while j < len(tokens) and not _is_flag(tokens[j]):
+                    collected.append(tokens[j])
+                    j += 1
+                if not collected:
+                    print(f"{tok} requires a value")
+                    return
+                raw = " ".join(collected).strip()
+                if len(raw) >= 2 and ((raw[0] == raw[-1] == '"') or (raw[0] == raw[-1] == "'")):
+                    raw = raw[1:-1]
+                if tok in ("--from-brief", "--brief"):
+                    from_brief = raw
+                elif tok == "--notes":
+                    notes = raw
+                i = j
+                continue
+            if tok in single_value_flags:
+                if i + 1 >= len(tokens):
+                    print(f"{tok} requires a value")
+                    return
+                val = tokens[i + 1]
+                if tok == "--model":
+                    model = val
+                elif tok == "--provider":
+                    provider = val
+                elif tok == "--from-linear":
+                    from_linear = val
+                elif tok == "--states":
+                    linear_states = tuple(
+                        s.strip().lower() for s in val.split(",") if s.strip()
+                    )
+                elif tok == "--repo":
+                    repo = val.strip()
+                i += 2
+                continue
+            if tok.startswith("D-") and demand_id is None:
+                demand_id = tok
+                i += 1
+                continue
+            print(f"Unknown argument: {tok}")
+            return
+
+        # Phase 1: dry plan
+        plan_result = run_decompose(
+            parent_id=demand_id,
+            from_brief=from_brief,
+            from_linear=from_linear,
+            linear_state_types=linear_states,
+            notes=notes,
+            provider=provider,
+            model=model,
+            dry_run=True,
+            force=force,
+            repo=repo,
+        )
+        if isinstance(plan_result, str):
+            print(f"✗ {plan_result}")
+            return
+        plan = plan_result.plan
+        print(f"Parent: {plan.parent_id}")
+        print(f"Brief:  {plan.parent_brief}")
+        if from_linear:
+            print(f"Source: linear ({from_linear})")
+        print(f"Tickets ({len(plan.tickets)}):")
+        for slug in plan.topo_order:
+            t = next(t for t in plan.tickets if t.slug == slug)
+            dep_str = f" (after: {', '.join(t.depends_on)})" if t.depends_on else ""
+            print(f"  - {t.slug}{dep_str}: {t.brief}")
+            if t.rationale:
+                print(f"      why: {t.rationale}")
+
+        if dry_run:
+            print("\n(dry run: nothing created)")
+            return
+
+        if not confirm:
+            try:
+                reply = input("\nCreate these demands? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\naborted")
+                return
+            if reply not in ("y", "yes"):
+                print("aborted")
+                return
+
+        # Phase 2: create children directly from the plan we already validated.
+        # Avoids a second LLM call / second Linear fetch.
+        from hermes_cli.workgraph import split_demand
+
+        slug_to_id: dict[str, str] = {}
+        created: list[tuple[str, str, list[str], str]] = []  # (slug, id, dep_ids, brief)
+        for slug in plan.topo_order:
+            ticket = next(t for t in plan.tickets if t.slug == slug)
+            dep_ids = [slug_to_id[d] for d in ticket.depends_on if d in slug_to_id]
+            try:
+                record = split_demand(
+                    plan.parent_id,
+                    brief=ticket.brief,
+                    depends_on=dep_ids or None,
+                    repo=repo,  # None → inherits parent's repo
+                )
+            except Exception as exc:
+                print(f"✗ failed creating {slug}: {exc}")
+                return
+            slug_to_id[slug] = record["id"]
+            created.append((slug, record["id"], dep_ids, record["brief"]))
+
+        # Mark the parent as a decomposed grouping node so the swarm does
+        # NOT spawn a worker on it (children carry the real work).
+        if created:
+            from hermes_cli.workgraph import mark_decomposed
+            mark_decomposed(plan.parent_id, child_count=len(created))
+
+        print(f"\nCreated {len(created)} child demands under {plan.parent_id}:")
+        for slug, did, deps, brief in created:
+            dep_str = f" (after {', '.join(deps)})" if deps else ""
+            print(f"  {did}: {brief}{dep_str}")
+        print(f"\nParent {plan.parent_id} marked as decomposed (not swarm-spawnable).")
+        print("Run /wg-demand tree to see the structure.")
+
+    def _handle_wg_swarm_command(self, command: str):
+        """/wg-swarm <on|off|status|tick|run> — auto-spawn controller.
+
+        on [--cap N]         Enable swarm; optionally set cap.
+        off                  Disable swarm.
+        status               Show current swarm state + live fleet count.
+        tick [--cap N]       Do one spawn cycle respecting cap.
+        run [--interval S] [--cap N] [--max N]
+                             Loop ticks until /wg-swarm off, or --max reached.
+        """
+        from hermes_cli.workgraph import load_swarm_state
+        from hermes_cli.workgraph_swarm import (
+            count_live_wts_sessions,
+            run_until_stopped,
+            set_enabled,
+            tick,
+        )
+
+        tokens = command.split()[1:]
+        if not tokens:
+            tokens = ["status"]
+        sub = tokens[0].strip().lower()
+        rest = tokens[1:]
+
+        cap: int | None = None
+        interval: float = 10.0
+        max_ticks: int | None = None
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--cap":
+                if i + 1 >= len(rest):
+                    print("--cap requires a value")
+                    return
+                try:
+                    cap = int(rest[i + 1])
+                except ValueError:
+                    print("--cap must be an integer")
+                    return
+                i += 2
+                continue
+            if tok == "--interval":
+                if i + 1 >= len(rest):
+                    print("--interval requires a value")
+                    return
+                try:
+                    interval = float(rest[i + 1])
+                except ValueError:
+                    print("--interval must be numeric")
+                    return
+                i += 2
+                continue
+            if tok == "--max":
+                if i + 1 >= len(rest):
+                    print("--max requires a value")
+                    return
+                try:
+                    max_ticks = int(rest[i + 1])
+                except ValueError:
+                    print("--max must be an integer")
+                    return
+                i += 2
+                continue
+            print(f"Unknown argument: {tok}")
+            return
+
+        if sub == "status":
+            state = load_swarm_state()
+            live = count_live_wts_sessions()
+            print("swarm:")
+            print(f"  enabled: {state.get('enabled', False)}")
+            print(f"  cap:     {state.get('cap', 6)}")
+            print(f"  live wts-* sessions: {live}")
+            print(f"  last updated: {state.get('updatedAt')}")
+            return
+
+        if sub == "on":
+            state = set_enabled(True, cap=cap)
+            print(f"swarm enabled (cap={state.get('cap')})")
+            return
+
+        if sub == "off":
+            state = set_enabled(False, cap=cap)
+            print(f"swarm disabled (cap={state.get('cap')})")
+            return
+
+        if sub == "tick":
+            result = tick(cap=cap)
+            if result.spawned:
+                print(f"✓ tick: {result.reason}")
+            else:
+                print(f"· tick: {result.reason}")
+            return
+
+        if sub == "run":
+            # Enable swarm when running; disabled flag is the kill switch.
+            set_enabled(True, cap=cap)
+            import sys
+            import datetime as _dt
+
+            print(
+                f"swarm running (interval={interval}s, cap={cap or load_swarm_state().get('cap', 6)}, max={max_ticks})."
+            )
+            print("Kill switch: /wg-swarm off in another session, or Ctrl-C here.")
+            sys.stdout.flush()
+
+            def _on_tick(r):
+                ts = _dt.datetime.now().strftime("%H:%M:%S")
+                marker = "✓" if r.spawned else "·"
+                print(f"[{ts}] {marker} {r.reason}", flush=True)
+
+            try:
+                run_until_stopped(
+                    interval_s=interval,
+                    cap=cap,
+                    max_ticks=max_ticks,
+                    on_tick=_on_tick,
+                )
+            except KeyboardInterrupt:
+                print("swarm interrupted by Ctrl-C", flush=True)
+                return
+            return
+
+        print("Usage: /wg-swarm <on|off|status|tick|run> [--cap N] [--interval S] [--max N]")
+
+    def _handle_wg_spawn_command(self, command: str):
+        """/wg-spawn [demand-id] [--slug <slug>] [--dry-run] — spawn a wts worker for a demand."""
+        from hermes_cli.workgraph_spawner import run_spawn
+
+        tokens = command.split()[1:]
+        demand_id: str | None = None
+        slug_override: str | None = None
+        dry_run = False
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--dry-run":
+                dry_run = True
+                i += 1
+                continue
+            if tok == "--slug":
+                if i + 1 >= len(tokens):
+                    print("--slug requires a value")
+                    return
+                slug_override = tokens[i + 1]
+                i += 2
+                continue
+            if tok.startswith("D-") and demand_id is None:
+                demand_id = tok
+                i += 1
+                continue
+            print(f"Unknown argument: {tok}")
+            return
+
+        result = run_spawn(demand_id, slug_override=slug_override, dry_run=dry_run)
+        if isinstance(result, str):
+            print(f"✗ {result}")
+            return
+
+        if dry_run:
+            print(f"Would spawn for {result.demand_id}: {result.brief}")
+            print(f"  slug: {result.slug}")
+            print(f"  wts:  wts new {result.slug} {result.brief!r}")
+            print(f"  optimistic claim: {result.pending_claim}")
+            return
+
+        print(f"Spawned worker for {result.demand_id}: {result.brief}")
+        print(f"  slug: {result.slug}")
+        if result.tmux_session:
+            print(f"  tmux session: {result.tmux_session}")
+        else:
+            print("  tmux session: (not yet visible \u2014 worker may still be booting)")
+        if result.cwd:
+            print(f"  cwd: {result.cwd}")
+        if result.request_file:
+            print(f"  seeded: {result.request_file}")
+        else:
+            print("  seeded: (skipped \u2014 cwd not available; run /wg-claim manually)")
+        print(f"  optimistic claim: {result.pending_claim}")
+
+    def _handle_wg_done_check_command(self, command: str):
+        """/wg-done-check [#N|session-id] — evaluate done-when against artifacts."""
+        from hermes_cli.workgraph import current_snapshot_id, evaluate_done
+
+        parts = command.split(None, 1)
+        override = parts[1].strip() if len(parts) > 1 else ""
+
+        snapshot = None
+        if override:
+            snapshot = self._resolve_workgraph_ref(override)
+        if snapshot is None:
+            # default: current session
+            sid = current_snapshot_id()
+            if sid:
+                snapshot = next(
+                    (s for s in self._gather_workgraph_snapshots() if s.id == sid),
+                    None,
+                )
+        if snapshot is None:
+            print("No workgraph session found.")
+            return
+        report = evaluate_done(snapshot)
+        print(f"session: {snapshot.id} (status={snapshot.status})")
+        print(f"  done-when: {report['doneWhen'] or '(not declared)'}")
+        print(f"  has PR artifact: {report['hasPR']}")
+        print(f"  PR merged: {report['mergedPR']}")
+        print(f"  tests green: {report['testsGreen']}")
+        print(f"  satisfied: {report['satisfied']}")
+        if report["unmet"]:
+            print("  unmet:")
+            for reason in report["unmet"]:
+                print(f"    - {reason}")
+        if report["suggestion"]:
+            print(f"  suggestion: transition to '{report['suggestion']}'")
+
+    def _handle_wg_produced_command(self, command: str):
+        """/wg-produced <kind> <summary-or-url> — record an artifact for this session."""
+        from hermes_cli.workgraph import append_artifact, current_snapshot_id
+
+        parts = command.split(None, 2)
+        if len(parts) < 3:
+            print("Usage: /wg-produced <kind> <summary-or-url>")
+            print("  common kinds: pr, file, files, test, note")
+            return
+        _, kind, payload = parts
+        kind = kind.strip().lower()
+        payload = payload.strip()
+        if not kind or not payload:
+            print("Usage: /wg-produced <kind> <summary-or-url>")
+            return
+
+        # ensure a snapshot exists for this session
+        self._publish_workgraph_snapshot_safe()
+        target = current_snapshot_id()
+        if not target:
+            print("No tmux session detected; cannot bind artifact to a session.")
+            return
+
+        summary = payload
+        payload_obj: dict | None = None
+        if kind == "pr" and payload.startswith("http"):
+            summary = "PR recorded"
+            payload_obj = {"url": payload}
+        elif kind == "file":
+            payload_obj = {"path": payload}
+        elif kind == "files":
+            paths = [p.strip() for p in payload.split(",") if p.strip()]
+            payload_obj = {"paths": paths}
+            summary = f"{len(paths)} files"
+
+        record = append_artifact(
+            target,
+            kind=kind,
+            summary=summary,
+            payload=payload_obj,
+            dedupe_key=f"{kind}:{payload}",
+        )
+        if record is None:
+            print(f"Already recorded (deduped): {kind} {payload}")
+        else:
+            print(f"Recorded artifact for {target}: {kind} {summary}")
+
+    def _handle_wg_artifacts_command(self, command: str):
+        """/wg-artifacts [#N|session-id] — list recent artifacts for a session."""
+        from hermes_cli.workgraph import current_snapshot_id, read_artifacts, render_artifacts
+
+        parts = command.split(None, 1)
+        override = parts[1].strip() if len(parts) > 1 else ""
+
+        target = None
+        if override:
+            snapshot = self._resolve_workgraph_ref(override)
+            target = snapshot.id if snapshot else override
+        target = target or current_snapshot_id()
+        if not target:
+            print("No tmux session detected and no session-id provided.")
+            print("Usage: /wg-artifacts [#N|session-id]")
+            return
+        artifacts = read_artifacts(target, limit=30)
+        for line in render_artifacts(target, artifacts):
+            print(line)
+
+    def _handle_wg_intent_command(self, command: str):
+        """/wg-intent <subcommand> [value] — manage structured intent."""
+        from hermes_cli.workgraph import SessionIntent, current_snapshot_id, read_snapshot, update_intent
+
+        parts = command.split(None, 2)
+        sub = (parts[1].strip().lower() if len(parts) > 1 else "")
+        value = parts[2].strip() if len(parts) > 2 else ""
+
+        if not sub or sub in ("help", "?"):
+            print("Usage: /wg-intent <subcommand> [value]")
+            print("  goal <text>         Set the one-line goal")
+            print("  plan <step>         Append a plan step (use 'plan clear' to reset)")
+            print("  produces <value>    Append to produces list")
+            print("  touches <path>      Append a path/glob being modified")
+            print("  needs <value>       Append a dependency this session needs")
+            print("  done-when <text>    Set completion criteria")
+            print("  clear               Clear all intent fields")
+            print("  show                Show current intent")
+            return
+
+        # Make sure the current session has a snapshot to mutate.
+        snapshot_id = current_snapshot_id() or (
+            self._publish_workgraph_snapshot_safe(status=self._workgraph_status) or
+            getattr(self, "_last_workgraph_snapshot", None)
+        )
+        # Force a publish so a snapshot exists even without tmux.
+        self._publish_workgraph_snapshot_safe()
+        existing = None
+        sid = current_snapshot_id()
+        if sid:
+            existing = read_snapshot(sid)
+        if existing is None:
+            print("No workgraph snapshot yet; try /wg-publish first.")
+            return
+
+        if sub == "show":
+            if existing.intent.is_empty():
+                print("(no intent set)")
+                return
+            if existing.intent.goal:
+                print(f"goal: {existing.intent.goal}")
+            if existing.intent.plan:
+                print("plan:")
+                for step in existing.intent.plan:
+                    print(f"  - {step}")
+            if existing.intent.produces:
+                print("produces: " + ", ".join(existing.intent.produces))
+            if existing.intent.touches:
+                print("touches: " + ", ".join(existing.intent.touches))
+            if existing.intent.needs:
+                print("needs: " + ", ".join(existing.intent.needs))
+            if existing.intent.doneWhen:
+                print(f"done-when: {existing.intent.doneWhen}")
+            return
+
+        def _mutate(intent: SessionIntent) -> SessionIntent:
+            if sub == "clear":
+                return SessionIntent()
+            if sub == "goal":
+                intent.goal = value or None
+            elif sub == "plan":
+                if value.lower() == "clear":
+                    intent.plan = []
+                elif value:
+                    intent.plan.append(value)
+            elif sub == "produces":
+                if value and value not in intent.produces:
+                    intent.produces.append(value)
+            elif sub == "touches":
+                if value and value not in intent.touches:
+                    intent.touches.append(value)
+            elif sub == "needs":
+                if value and value not in intent.needs:
+                    intent.needs.append(value)
+            elif sub in ("done-when", "donewhen", "done_when"):
+                intent.doneWhen = value or None
+            else:
+                raise ValueError(f"unknown subcommand: {sub}")
+            return intent
+
+        try:
+            updated = update_intent(existing.id, _mutate)
+        except ValueError as e:
+            print(f"Workgraph intent error: {e}")
+            return
+        if updated is None:
+            print("Workgraph intent error: snapshot disappeared mid-update")
+            return
+        print(f"Updated intent for {updated.id}")
+
+    def _handle_wg_send_command(self, command: str):
+        parts = command.split(None, 2)
+        if len(parts) < 3:
+            print("Usage: /wg-send <#N|session-id> <message>")
+            return
+        _, ref, body = parts
+        ref = ref.strip()
+        body = body.strip()
+        if not ref or not body:
+            print("Usage: /wg-send <#N|session-id> <message>")
+            return
+        try:
+            from hermes_cli.workgraph import (
+                append_request,
+                current_snapshot_id,
+                nudge_tmux_pane,
+                write_worker_request_file,
+            )
+
+            snapshot = self._resolve_workgraph_ref(ref)
+            if not snapshot:
+                print(f"No workgraph session found: {ref}")
+                print("(Use /workgraph to see known sessions.)")
+                return
+            target = snapshot.id
+
+            from_id = current_snapshot_id()
+            file_path = None
+            if snapshot.cwd:
+                try:
+                    file_path = write_worker_request_file(snapshot.cwd, body, from_id=from_id)
+                except Exception as exc:
+                    print(f"Could not write .hermes-request.txt: {exc}")
+
+            nudged = nudge_tmux_pane(
+                snapshot.tmuxSession,
+                "read .hermes-request.txt and follow the instructions",
+            ) if snapshot.tmuxSession else False
+
+            record = append_request(
+                target,
+                body=body,
+                from_id=from_id,
+                type="send",
+                extra={
+                    "file": str(file_path) if file_path else None,
+                    "nudged": nudged,
+                    "tmuxSession": snapshot.tmuxSession,
+                },
+            )
+
+            print(f"Sent {record['id']} -> {target}")
+            if file_path:
+                print(f"  file: {file_path}")
+            print(f"  tmux nudge: {'sent' if nudged else 'skipped'}")
+            print("  audit: ~/.pi/agent/workgraph/requests/" + f"{target}.jsonl")
+        except Exception as e:
+            print(f"Workgraph send error: {e}")
+
+    def _handle_wg_inbox_command(self, command: str):
+        parts = command.split(None, 1)
+        override = parts[1].strip() if len(parts) > 1 else ""
+        try:
+            from hermes_cli.workgraph import current_snapshot_id, read_requests, render_requests
+
+            target = None
+            if override:
+                snapshot = self._resolve_workgraph_ref(override)
+                target = snapshot.id if snapshot else override
+            target = target or current_snapshot_id()
+            if not target:
+                print("No tmux session detected and no session-id provided.")
+                print("Usage: /wg-inbox [#N|session-id]")
+                return
+            requests = read_requests(target, limit=20)
+            for line in render_requests(target, requests):
+                print(line)
+        except Exception as e:
+            print(f"Workgraph inbox error: {e}")
 
     def _show_usage(self):
         """Show rate limits (if available) and session token usage."""
@@ -7729,7 +8848,10 @@ class HermesCLI:
             request_overrides=turn_route.get("request_overrides"),
         ):
             return None
-        
+
+        # Ambient workgraph publish: mark working at turn start
+        self._publish_workgraph_snapshot_safe(status="working")
+
         # Pre-process images through the vision tool (Gemini Flash) so the
         # main model receives text descriptions instead of raw base64 image
         # content — works with any model, not just vision-capable ones.
@@ -7992,6 +9114,18 @@ class HermesCLI:
 
             # Get the final response
             response = result.get("final_response", "") if result else ""
+
+            # Ambient workgraph publish: derive lastProgress from response
+            try:
+                preview = (response or "").strip().replace("\n", " ")
+                if preview:
+                    self._workgraph_last_progress = preview[:200]
+                next_status = "waiting"
+                if result and (result.get("failed") or result.get("interrupted")):
+                    next_status = "blocked" if result.get("failed") else "waiting"
+                self._publish_workgraph_snapshot_safe(status=next_status)
+            except Exception:
+                pass
 
             # Auto-generate session title after first exchange (non-blocking)
             if response and result and not result.get("failed") and not result.get("partial"):
@@ -8386,6 +9520,9 @@ class HermesCLI:
 
     def run(self):
         """Run the interactive CLI loop with persistent input at bottom."""
+        # Ambient workgraph publish: record session presence at startup.
+        self._publish_workgraph_snapshot_safe(status="waiting")
+
         # Push the entire TUI to the bottom of the terminal so the banner,
         # responses, and prompt all appear pinned to the bottom — empty
         # space stays above, not below.  This prints enough blank lines to
