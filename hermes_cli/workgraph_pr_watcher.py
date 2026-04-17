@@ -153,8 +153,12 @@ def find_existing_fix_demand(pr_number: int) -> dict | None:
     return None
 
 
-def create_fix_demand(pr: PRStatus, repo: str | None = None) -> dict | None:
-    """Create a demand to fix CI on a failing PR."""
+def create_fix_demand(pr: PRStatus, local_repo: str | None = None) -> dict | None:
+    """Create a demand to fix CI on a failing PR.
+
+    `local_repo` is the LOCAL checkout name (e.g. 'shoreline'), NOT the
+    GitHub owner/repo. Defaults to DEFAULT_REPO.
+    """
     from hermes_cli.workgraph import create_demand, DEFAULT_REPO
 
     if find_existing_fix_demand(pr.number):
@@ -173,7 +177,7 @@ def create_fix_demand(pr: PRStatus, repo: str | None = None) -> dict | None:
         brief=brief,
         tags=[f"fix-ci:pr-{pr.number}", "auto-fix-ci"],
         notes=f"PR URL: {pr.url}\nFailing: {failing_str}",
-        repo=repo or DEFAULT_REPO,
+        repo=local_repo or DEFAULT_REPO,
     )
 
 
@@ -187,8 +191,12 @@ def find_existing_review_demand(pr_number: int) -> dict | None:
     return None
 
 
-def create_review_demand(pr: PRStatus, repo: str | None = None) -> dict | None:
-    """Create a demand to address review feedback on a PR."""
+def create_review_demand(pr: PRStatus, local_repo: str | None = None) -> dict | None:
+    """Create a demand to address review feedback on a PR.
+
+    `local_repo` is the LOCAL checkout name (e.g. 'shoreline'), NOT the
+    GitHub owner/repo. Defaults to DEFAULT_REPO.
+    """
     from hermes_cli.workgraph import create_demand, DEFAULT_REPO
 
     if find_existing_review_demand(pr.number):
@@ -206,13 +214,21 @@ def create_review_demand(pr: PRStatus, repo: str | None = None) -> dict | None:
         brief=brief,
         tags=[f"fix-review:pr-{pr.number}", "auto-fix-review"],
         notes=f"PR URL: {pr.url}\nReview decision: {pr.review_decision}",
-        repo=repo or DEFAULT_REPO,
+        repo=local_repo or DEFAULT_REPO,
     )
 
 
-def scan_and_create_fixes(repo: str | None = None) -> list[dict]:
-    """One scan pass: list PRs, find CI failures + review requests, create demands."""
-    prs = list_open_prs(repo)
+def scan_and_create_fixes(
+    github_repo: str | None = None,
+    local_repo: str | None = None,
+) -> list[dict]:
+    """One scan pass: list PRs, find CI failures + review requests, create demands.
+
+    `github_repo` is passed to `gh pr list --repo` (e.g. 'Shoreline-Medical-Admin/shoreline-web').
+    `local_repo` is the LOCAL checkout name for demand routing (e.g. 'shoreline').
+    They are intentionally separate: GitHub identifies PRs, local_repo routes workers.
+    """
+    prs = list_open_prs(github_repo)
     created: list[dict] = []
     for pr in prs:
         if pr.is_draft:
@@ -221,7 +237,7 @@ def scan_and_create_fixes(repo: str | None = None) -> list[dict]:
             continue
         # CI failures → fix-ci demand
         if pr.check_status == "fail":
-            demand = create_fix_demand(pr, repo=repo)
+            demand = create_fix_demand(pr, local_repo=local_repo)
             if demand:
                 logger.info(
                     "created fix-ci demand %s for PR #%d (%s)",
@@ -230,7 +246,7 @@ def scan_and_create_fixes(repo: str | None = None) -> list[dict]:
                 created.append(demand)
         # Review changes requested → fix-review demand
         if pr.review_decision == "CHANGES_REQUESTED":
-            demand = create_review_demand(pr, repo=repo)
+            demand = create_review_demand(pr, local_repo=local_repo)
             if demand:
                 logger.info(
                     "created fix-review demand %s for PR #%d",
@@ -264,28 +280,35 @@ def print_pr_status(repo: str | None = None) -> None:
         ))
 
 
-def run_watcher(repo: str | None = None, interval: float | None = None) -> None:
+def run_watcher(
+    github_repo: str | None = None,
+    local_repo: str | None = None,
+    interval: float | None = None,
+) -> None:
     """Main loop: poll PRs, create fix demands, sleep, repeat."""
     poll_s = interval if interval is not None else POLL_INTERVAL_S
-    effective_repo = repo or REPO or None
-    logger.info("PR watcher started (repo=%s, interval=%ds)", effective_repo, poll_s)
-    print(f"[pr-watcher] monitoring PRs (repo={effective_repo}, interval={poll_s}s)")
+    effective_github = github_repo or REPO or None
+    from hermes_cli.workgraph import DEFAULT_REPO
+    effective_local = local_repo or DEFAULT_REPO
+    logger.info("PR watcher started (github=%s, local=%s, interval=%ds)",
+                effective_github, effective_local, poll_s)
+    print(f"[pr-watcher] monitoring PRs (github={effective_github}, local_repo={effective_local}, interval={poll_s}s)")
 
     while True:
         try:
-            created = scan_and_create_fixes(effective_repo)
+            created = scan_and_create_fixes(github_repo=effective_github, local_repo=effective_local)
             if created:
                 for d in created:
-                    print(f"[pr-watcher] created fix-ci demand {d['id']}: {d['brief'][:80]}")
+                    print(f"[pr-watcher] created demand {d['id']}: {d['brief'][:80]}")
             else:
-                # Count current status for the log line
-                prs = list_open_prs(effective_repo)
+                prs = list_open_prs(effective_github)
                 wg_prs = [pr for pr in prs if is_workgraph_pr(pr)]
                 failing = sum(1 for p in wg_prs if p.check_status == "fail")
                 passing = sum(1 for p in wg_prs if p.check_status == "pass")
                 pending = sum(1 for p in wg_prs if p.check_status == "pending")
+                reviews = sum(1 for p in wg_prs if p.review_decision == "CHANGES_REQUESTED")
                 ts = time.strftime("%H:%M:%S")
-                print(f"[{ts}] {len(wg_prs)} workgraph PRs: {passing} green, {pending} pending, {failing} failing (0 new fix demands)")
+                print(f"[{ts}] {len(wg_prs)} PRs: {passing} green, {pending} pending, {failing} CI-fail, {reviews} changes-requested")
         except Exception as exc:
             logger.exception("PR watcher scan error: %s", exc)
             print(f"[pr-watcher] error: {exc}")

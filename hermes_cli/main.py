@@ -5013,18 +5013,20 @@ def cmd_wg_pr_watch(args):
         run_watcher,
         scan_and_create_fixes,
     )
-    repo = getattr(args, "repo", None)
+    github_repo = getattr(args, "repo", None)
+    local_repo = getattr(args, "local_repo", None)
     if getattr(args, "status", False):
-        print_pr_status(repo)
+        print_pr_status(github_repo)
     elif getattr(args, "once", False):
-        created = scan_and_create_fixes(repo)
+        created = scan_and_create_fixes(github_repo=github_repo, local_repo=local_repo)
         for d in created:
             print(f"created: {d['id']} {d['brief'][:80]}")
         if not created:
             print("no new fix demands needed")
     else:
         run_watcher(
-            repo=repo,
+            github_repo=github_repo,
+            local_repo=local_repo,
             interval=getattr(args, "interval", 60),
         )
 
@@ -7158,7 +7160,9 @@ Examples:
         ),
     )
     wg_pr_watch_parser.add_argument("--repo", default=None,
-        help="GitHub repo (owner/name). Default: auto-detect or $WG_PR_WATCH_REPO")
+        help="GitHub repo for PR lookup (owner/name, e.g. Shoreline-Medical-Admin/shoreline-web)")
+    wg_pr_watch_parser.add_argument("--local-repo", default=None,
+        help="Local checkout name for demand routing (e.g. 'shoreline'). Default: $HERMES_DEFAULT_REPO")
     wg_pr_watch_parser.add_argument("--interval", type=int, default=60,
         help="Poll interval in seconds (default: 60)")
     wg_pr_watch_parser.add_argument("--once", action="store_true",
