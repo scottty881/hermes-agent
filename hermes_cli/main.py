@@ -5006,6 +5006,29 @@ def cmd_wg_split(args):
         print(f"  deps:  {', '.join(record['dependsOn'])}")
 
 
+def cmd_wg_pr_watch(args):
+    """Monitor open workgraph PRs and auto-create fix demands."""
+    from hermes_cli.workgraph_pr_watcher import (
+        print_pr_status,
+        run_watcher,
+        scan_and_create_fixes,
+    )
+    repo = getattr(args, "repo", None)
+    if getattr(args, "status", False):
+        print_pr_status(repo)
+    elif getattr(args, "once", False):
+        created = scan_and_create_fixes(repo)
+        for d in created:
+            print(f"created: {d['id']} {d['brief'][:80]}")
+        if not created:
+            print("no new fix demands needed")
+    else:
+        run_watcher(
+            repo=repo,
+            interval=getattr(args, "interval", 60),
+        )
+
+
 def cmd_wg_status(args):
     """Unified live view of workers × demands × swarm.
 
@@ -7124,6 +7147,25 @@ Examples:
     wg_teardown_parser.add_argument("--force", action="store_true",
         help="Bypass the dirty/unpushed guard (DESTROYS uncommitted work)")
     wg_teardown_parser.set_defaults(func=cmd_wg_teardown)
+
+    wg_pr_watch_parser = subparsers.add_parser(
+        "wg-pr-watch",
+        help="Monitor open workgraph PRs and auto-create fix demands",
+        description=(
+            "Polls GitHub for open PRs created by workgraph workers. When a "
+            "PR has failing CI or CHANGES_REQUESTED reviews, creates a fix "
+            "demand that the swarm picks up."
+        ),
+    )
+    wg_pr_watch_parser.add_argument("--repo", default=None,
+        help="GitHub repo (owner/name). Default: auto-detect or $WG_PR_WATCH_REPO")
+    wg_pr_watch_parser.add_argument("--interval", type=int, default=60,
+        help="Poll interval in seconds (default: 60)")
+    wg_pr_watch_parser.add_argument("--once", action="store_true",
+        help="Single scan, then exit (don't loop)")
+    wg_pr_watch_parser.add_argument("--status", action="store_true",
+        help="Print a status table of all open workgraph PRs and exit")
+    wg_pr_watch_parser.set_defaults(func=cmd_wg_pr_watch)
 
     wg_status_parser = subparsers.add_parser(
         "wg-status",
