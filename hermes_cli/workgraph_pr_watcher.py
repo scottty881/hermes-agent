@@ -311,29 +311,54 @@ def _list_wts_sessions() -> dict[str, str]:
     return result
 
 
-def find_session_for_pr(pr: PRStatus) -> str | None:
+def find_session_for_pr(pr: PRStatus) -> tuple[str | None, str]:
     """Find a live tmux session that has the PR's branch checked out.
+
+    Returns (session_name_or_None, match_reason).
 
     Matches by:
       1. Session named wts-PR-<number>*
       2. Session whose snapshot branch matches the PR branch
       3. Session named after the PR's branch slug
     """
-    from hermes_cli.workgraph import nudge_tmux_pane as _  # noqa: just verify import
     sessions = _list_wts_sessions()
     pr_num = str(pr.number)
+
+    # Also check what's actually live in tmux
+    live_sessions: set[str] = set()
+    for sock in ("vm", None):
+        cmd = ["tmux"] + (["-L", sock] if sock else []) + ["list-sessions", "-F", "#S"]
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=2)
+            for l in out.splitlines():
+                live_sessions.add(l.strip())
+        except Exception:
+            pass
+
     for sess_name, branch in sessions.items():
-        # Match by PR number in session name
+        matched = False
+        reason = ""
         if f"PR-{pr_num}" in sess_name:
-            return sess_name
-        # Match by branch name
-        if branch == pr.branch:
-            return sess_name
-        # Match by slug in session name matching branch slug
-        slug_part = sess_name.replace("wts-", "")
-        if slug_part and slug_part in pr.branch:
-            return sess_name
-    return None
+            matched = True
+            reason = f"session name contains PR-{pr_num}"
+        elif branch == pr.branch:
+            matched = True
+            reason = f"snapshot branch matches ({branch})"
+        elif sess_name.replace("wts-", "") and sess_name.replace("wts-", "") in pr.branch:
+            matched = True
+            reason = f"slug '{sess_name}' found in branch '{pr.branch}'"
+
+        if matched:
+            if sess_name in live_sessions:
+                return sess_name, reason
+            else:
+                logger.info(
+                    "PR #%d: matched %s (%s) but session NOT in live tmux",
+                    pr.number, sess_name, reason,
+                )
+                # Don't return a dead session — fall through to demand creation
+                continue
+    return None, "no matching session found"
 
 
 def nudge_session_for_pr(pr: PRStatus) -> tuple[str | None, str]:
@@ -343,9 +368,9 @@ def nudge_session_for_pr(pr: PRStatus) -> tuple[str | None, str]:
     """
     from hermes_cli.workgraph import nudge_tmux_pane
 
-    session = find_session_for_pr(pr)
+    session, match_reason = find_session_for_pr(pr)
     if not session:
-        return None, "no session found"
+        return None, f"no live session ({match_reason})"
 
     parts = []
     if pr.check_status == "fail":
@@ -366,8 +391,12 @@ def nudge_session_for_pr(pr: PRStatus) -> tuple[str | None, str]:
 
     msg = " ".join(parts) + " Do not wait for human feedback."
     nudged = nudge_tmux_pane(session, msg)
-    action = f"nudged {session}" if nudged else f"nudge failed for {session}"
-    return session, action
+    if nudged:
+        return session, f"nudged {session} ({match_reason})"
+    else:
+        # Nudge failed — session may be dead/renamed. Return None so
+        # the caller falls back to creating a demand.
+        return None, f"nudge failed for {session} ({match_reason}) — will create demand instead"
 
 
 # ---------------------------------------------------------------------------
@@ -398,10 +427,9 @@ def scan_and_act(
 
         # Try nudging an existing session first
         session, action = nudge_session_for_pr(pr)
-        if session:
-            actions.append(f"PR #{pr.number}: {action}")
-        else:
-            # No session → create a demand for the swarm
+        actions.append(f"PR #{pr.number}: {action}")
+        if not session:
+            # No live session or nudge failed → create a demand for the swarm
             if pr.check_status == "fail":
                 d = create_fix_demand(pr, local_repo=local_repo)
                 if d:
@@ -410,6 +438,8 @@ def scan_and_act(
                 d = create_review_demand(pr, local_repo=local_repo)
                 if d:
                     actions.append(f"PR #{pr.number}: created fix-review demand {d['id']}")
+            # Also try to reap the dead session's worktree if it exists
+            # (the session was matched but not live — orphan)
     return actions
 
 
