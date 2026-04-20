@@ -49,6 +49,7 @@ class PRStatus:
     check_status: str   # pass, fail, pending, unknown
     failing_checks: list[str]
     review_decision: str | None  # APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, None
+    mergeable: str      # MERGEABLE, CONFLICTING, UNKNOWN
 
 
 def _gh(*args: str, timeout: float = 30.0) -> tuple[int, str]:
@@ -66,9 +67,9 @@ def _gh(*args: str, timeout: float = 30.0) -> tuple[int, str]:
 
 
 def list_open_prs(repo: str | None = None) -> list[PRStatus]:
-    """Fetch all open PRs with their check status."""
+    """Fetch all open PRs with their check status and mergeable state."""
     cmd = ["pr", "list", "--state", "open", "--limit", "100",
-           "--json", "number,title,headRefName,url,state,isDraft,statusCheckRollup,reviewDecision"]
+           "--json", "number,title,headRefName,url,state,isDraft,statusCheckRollup,reviewDecision,mergeable"]
     if repo:
         cmd += ["--repo", repo]
     rc, out = _gh(*cmd)
@@ -113,6 +114,7 @@ def list_open_prs(repo: str | None = None) -> list[PRStatus]:
             check_status=check_status,
             failing_checks=failing,
             review_decision=pr.get("reviewDecision"),
+            mergeable=(pr.get("mergeable") or "UNKNOWN").upper(),
         ))
     return result
 
@@ -236,6 +238,38 @@ def create_review_demand(pr: PRStatus, local_repo: str | None = None) -> dict | 
     )
 
 
+def find_existing_conflict_demand(pr_number: int) -> dict | None:
+    """Check if a conflict-resolution demand already exists for this PR."""
+    from hermes_cli.workgraph import list_demands
+    tag = f"fix-conflicts:pr-{pr_number}"
+    for d in list_demands():
+        if tag in d.get("tags", []) and d["status"] in ("open", "claimed"):
+            return d
+    return None
+
+
+def create_conflict_demand(pr: PRStatus, local_repo: str | None = None) -> dict | None:
+    """Create a demand to resolve merge conflicts on a PR."""
+    from hermes_cli.workgraph import create_demand, DEFAULT_REPO
+
+    if find_existing_conflict_demand(pr.number):
+        return None
+
+    brief = (
+        f"Fix merge conflicts on PR #{pr.number} ({pr.branch}): "
+        f"the PR has conflicts with main. "
+        f"Check out the EXISTING branch '{pr.branch}' (do NOT create a new branch). "
+        f"Run `git fetch origin && git rebase origin/main`, resolve conflicts, "
+        f"then `git push --force-with-lease`."
+    )
+    return create_demand(
+        brief=brief,
+        tags=[f"fix-conflicts:pr-{pr.number}", "auto-fix-conflicts"],
+        notes=f"PR URL: {pr.url}\nmergeable: {pr.mergeable}",
+        repo=local_repo or DEFAULT_REPO,
+    )
+
+
 def scan_and_create_fixes(
     github_repo: str | None = None,
     local_repo: str | None = None,
@@ -281,19 +315,23 @@ def print_pr_status(repo: str | None = None) -> None:
     if not wg_prs:
         print("No open workgraph PRs found.")
         return
-    print("%-6s %-12s %-30s %-8s %-20s %s" % (
-        "PR", "CI", "branch", "review", "failing", "title",
+    print("%-6s %-12s %-10s %-8s %-25s %s" % (
+        "PR", "CI", "merge", "review", "branch", "title",
     ))
-    print("-" * 110)
+    print("-" * 100)
     for pr in sorted(wg_prs, key=lambda p: p.number):
-        failing_str = ", ".join(pr.failing_checks[:3]) if pr.failing_checks else "-"
-        review = pr.review_decision or "-"
-        print("%-6s %-12s %-30s %-8s %-20s %s" % (
+        failing_str = ", ".join(pr.failing_checks[:2]) if pr.failing_checks else ""
+        review = (pr.review_decision or "-")[:8]
+        merge = "CONFLICT" if pr.mergeable == "CONFLICTING" else "ok" if pr.mergeable == "MERGEABLE" else "?"
+        ci = pr.check_status
+        if failing_str:
+            ci = f"FAIL:{failing_str[:15]}"
+        print("%-6s %-12s %-10s %-8s %-25s %s" % (
             f"#{pr.number}",
-            pr.check_status,
-            pr.branch[:30],
-            review[:8],
-            failing_str[:20],
+            ci,
+            merge,
+            review,
+            pr.branch[:25],
             pr.title[:40],
         ))
 
@@ -404,6 +442,12 @@ def nudge_session_for_pr(pr: PRStatus) -> tuple[str | None, str]:
             f"Run `gh pr view {pr.number} --comments` to read the feedback, "
             f"address each comment, commit, and push."
         )
+    if pr.mergeable == "CONFLICTING":
+        parts.append(
+            f"PR #{pr.number} has merge conflicts with main. "
+            f"Run `git fetch origin && git rebase origin/main`, resolve conflicts, "
+            f"then `git push --force-with-lease`."
+        )
     if not parts:
         return session, "nothing to nudge"
 
@@ -439,7 +483,11 @@ def scan_and_act(
             continue
         if not is_workgraph_pr(pr):
             continue
-        needs_action = pr.check_status == "fail" or pr.review_decision == "CHANGES_REQUESTED"
+        needs_action = (
+            pr.check_status == "fail"
+            or pr.review_decision == "CHANGES_REQUESTED"
+            or pr.mergeable == "CONFLICTING"
+        )
         if not needs_action:
             continue
 
@@ -456,8 +504,10 @@ def scan_and_act(
                 d = create_review_demand(pr, local_repo=local_repo)
                 if d:
                     actions.append(f"PR #{pr.number}: created fix-review demand {d['id']}")
-            # Also try to reap the dead session's worktree if it exists
-            # (the session was matched but not live — orphan)
+            if pr.mergeable == "CONFLICTING":
+                d = create_conflict_demand(pr, local_repo=local_repo)
+                if d:
+                    actions.append(f"PR #{pr.number}: created fix-conflicts demand {d['id']}")
     return actions
 
 
