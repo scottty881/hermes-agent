@@ -118,17 +118,21 @@ def list_open_prs(repo: str | None = None) -> list[PRStatus]:
 
 
 def is_workgraph_pr(pr: PRStatus) -> bool:
-    """Heuristic: was this PR created by a workgraph worker?
+    """Heuristic: is this PR something our system should manage?
 
-    Checks if the branch name matches known wts patterns, or if any
-    resolved demand references this PR number.
+    Intentionally broad — we'd rather nudge a PR that turns out to be
+    human-managed than miss one that needs attention. Matches:
+      1. Any demand resolution mentioning this PR number/URL
+      2. Any workgraph session snapshot whose branch matches the PR branch
+      3. A tmux session named wts-PR-<number>
+      4. Branch is a 3-word slug (wts name generation pattern)
+      5. Branch starts with feature/sma- (Linear ticket convention)
     """
     from hermes_cli.workgraph import list_demands
-    # Branch-name heuristic: wts-generated branches are 3-word slugs
-    # (e.g. "volt-brim-chief") or feature/sma-* patterns from workers
-    # that renamed their branches.
     branch = pr.branch
-    # Check if any resolved demand mentions this PR
+    pr_num = str(pr.number)
+
+    # 1. Demand resolution mentions this PR
     pr_ref = f"#{pr.number}"
     pr_ref_long = f"PR #{pr.number}"
     pr_ref_dash = f"PR-{pr.number}"
@@ -136,10 +140,24 @@ def is_workgraph_pr(pr: PRStatus) -> bool:
         resolution = d.get("resolution") or ""
         if any(ref in resolution for ref in (pr_ref, pr_ref_long, pr_ref_dash, pr.url)):
             return True
-    # Branch heuristic: 3-word slug pattern from wts name generation
+
+    # 2. Workgraph session snapshot branch matches
+    sessions = _list_wts_sessions()
+    for sess_name, sess_branch in sessions.items():
+        if sess_branch == branch:
+            return True
+        if f"PR-{pr_num}" in sess_name:
+            return True
+
+    # 3. Branch is a 3-word slug (wts auto-generated)
     parts = branch.split("-")
     if len(parts) == 3 and all(p.isalpha() for p in parts):
         return True
+
+    # 4. Branch follows the Linear ticket convention from wts workers
+    if branch.startswith("feature/sma-") or branch.startswith("sma-"):
+        return True
+
     return False
 
 
