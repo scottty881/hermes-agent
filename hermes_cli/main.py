@@ -5187,40 +5187,44 @@ def cmd_wg_status(args):
 
 
 def cmd_wg_teardown(args):
-    """Self-terminate the current worker: daemonize and run `wts rm`.
+    """Free the swarm slot. By default keeps tmux + worktree alive (soft).
 
-    A worker cannot cleanly run `wts rm <self>` from inside its own tmux
-    session because step 2 of `wts rm` (kill-session) kills the script
-    before it reaches step 3 (remove worktree). We work around this by
-    double-forking into a detached process (`setsid`) that survives the
-    tmux session dying, sleeps briefly so the caller can return a clean
-    exit, then exec's `wts rm`.
+    SOFT TEARDOWN (default):
+      Unregisters from the swarm's tracked set so the slot is freed for
+      new workers, but the tmux session and worktree stay alive. The
+      worker can continue responding to CI failures and review feedback
+      via the PR watcher's nudges. The reaper in the PR watcher will
+      hard-teardown once the PR is merged or closed.
 
-    SAFETY: before daemonizing we refuse to proceed if the worktree has
-    uncommitted changes or unpushed commits, because `wts rm` runs
-    `git checkout -f . && git clean -fd` which would destroy them. Pass
-    --force to bypass at your own risk.
+    HARD TEARDOWN (--hard):
+      Full cleanup: daemonize, then `wts rm` to kill the tmux session,
+      remove the worktree, and delete the branch. Use when you're done
+      with the session entirely.
 
-    WHAT GETS DELETED:
-      - the worker's tmux session (via `wts rm` → tmux kill-session)
-      - the worker's git worktree directory
-      - the worker's local branch (via `git worktree remove`)
-      - the workgraph session snapshot at
-          ~/.pi/agent/workgraph/sessions/wts-<name>.json
+      Safety guard: refuses if the worktree has uncommitted tracked
+      changes or unpushed commits. Use --force to bypass.
 
-    WHAT SURVIVES:
-      - the pi conversation jsonl at ~/.pi/agent/sessions/...  (we never
-        touch this path; it's the durable audit trail)
-      - the demand record at ~/agent/workgraph/demands/D-*.json
-      - any git commits that were already pushed to origin
-      - /tmp/hermes-wg-teardown-<name>.log (daemon output)
+    WHAT SOFT PRESERVES:
+      - tmux session (worker stays alive for PR lifecycle)
+      - git worktree + branch (worker can push fixes)
+      - pi conversation log
+      - demand record
+      - workgraph session snapshot
 
-    Usage from a worker's bash tool:
-        hermes wg-teardown
-        hermes wg-teardown --name <slug>      # override auto-detection
-        hermes wg-teardown --delay 5          # wait 5s before tearing down
-        hermes wg-teardown --dry-run          # print what it would do
-        hermes wg-teardown --force            # skip dirty/unpushed guard
+    WHAT HARD DELETES:
+      - tmux session, git worktree, local branch, workgraph snapshot
+
+    WHAT ALWAYS SURVIVES:
+      - pi conversation jsonl at ~/.pi/agent/sessions/...
+      - demand record at ~/agent/workgraph/demands/D-*.json
+      - pushed commits on origin
+
+    Usage:
+        hermes wg-teardown                    # soft: free slot, keep session
+        hermes wg-teardown --hard             # full cleanup
+        hermes wg-teardown --hard --force     # skip dirty/unpushed guard
+        hermes wg-teardown --name <slug>      # target a specific worker
+        hermes wg-teardown --dry-run          # preview
     """
     import os
     import pathlib
@@ -5278,8 +5282,10 @@ def cmd_wg_teardown(args):
     delay = max(0, int(getattr(args, "delay", 3) or 3))
     dry_run = bool(getattr(args, "dry_run", False))
     force = bool(getattr(args, "force", False))
+    hard = bool(getattr(args, "hard", False))
 
     log_path = f"/tmp/hermes-wg-teardown-{name}.log"
+    session_name = f"wts-{name}"
 
     # -------- safety guard: refuse to destroy unsaved work ------------
     # Must run in the PARENT process so the error is visible to the
@@ -5304,7 +5310,7 @@ def cmd_wg_teardown(args):
     if rc == 0:
         in_git_worktree = True
 
-    if in_git_worktree and not force:
+    if hard and in_git_worktree and not force:
         # (a) Tracked-file changes uncommitted? We intentionally ignore
         # untracked files (`-uno`) because wts creates scaffolding
         # (.claude/, .devenv/, .mcp.json) that isn't gitignored; blocking
@@ -5355,17 +5361,41 @@ def cmd_wg_teardown(args):
         sys.exit(3)
 
     if dry_run:
-        print(f"would teardown worker: {name}")
-        print(f"  delay:   {delay}s")
-        print(f"  log:     {log_path}")
-        print(f"  cmd:     wts rm {name}")
-        print(f"  force:   {force}")
-        print(f"  guard:   {'passed' if not guard_errors else 'FAILED'}")
+        mode = "HARD" if hard else "SOFT"
+        print(f"would teardown worker: {name} ({mode})")
+        print(f"  mode:    {mode}")
+        print(f"  session: {session_name}")
+        if hard:
+            print(f"  delay:   {delay}s")
+            print(f"  log:     {log_path}")
+            print(f"  cmd:     wts rm {name}")
+            print(f"  force:   {force}")
+            print(f"  guard:   {'passed' if not guard_errors else 'FAILED'}")
+        else:
+            print(f"  action:  unregister {session_name} from swarm fleet")
+            print(f"  keeps:   tmux session, worktree, branch (alive for PR lifecycle)")
         return
 
-    print(f"scheduling teardown of worker '{name}' in {delay}s (log: {log_path})")
+    # ==================================================================
+    # SOFT TEARDOWN (default): just free the swarm slot
+    # ==================================================================
+    if not hard:
+        try:
+            from hermes_cli.workgraph import unregister_spawned_worker
+            unregister_spawned_worker(session_name)
+        except Exception:
+            pass
+        print(f"soft teardown: freed swarm slot for '{name}'")
+        print(f"  tmux session {session_name} stays alive for PR lifecycle")
+        print(f"  worktree stays on disk")
+        print(f"  PR watcher will hard-teardown once PR merges/closes")
+        return
 
-    # -------- double-fork daemon --------------------------------------
+    # ==================================================================
+    # HARD TEARDOWN (--hard): full cleanup via daemonized wts rm
+    # ==================================================================
+    print(f"hard teardown: scheduling wts rm '{name}' in {delay}s (log: {log_path})")
+
     # First fork: parent returns to the worker's bash immediately.
     pid = os.fork()
     if pid > 0:
@@ -5390,42 +5420,27 @@ def cmd_wg_teardown(args):
             os.dup2(log.fileno(), 2)
             with open(os.devnull, "rb") as devnull:
                 os.dup2(devnull.fileno(), 0)
-            # `wts rm <name>` derives the worktree path as ${ROOT}-${name}
-            # where ROOT defaults to $(pwd). If we are still inside the
-            # worktree, this expands to <worktree>-<name> — wrong! Chdir to
-            # the main repo (or at minimum, its parent) and set WTS_ROOT so
-            # wts reconstructs the correct worktree path.
             if main_repo is not None and main_repo.is_dir():
                 try:
                     os.chdir(str(main_repo))
                     os.environ["WTS_ROOT"] = str(main_repo)
                 except Exception:
                     pass
-            print(f"[wg-teardown] name={name} pid={os.getpid()} cwd={os.getcwd()} WTS_ROOT={os.environ.get('WTS_ROOT','(unset)')}", flush=True)
+            print(f"[wg-teardown] HARD name={name} pid={os.getpid()} cwd={os.getcwd()}", flush=True)
             time.sleep(delay)
-            # Remove the WORKGRAPH SNAPSHOT (tracking metadata), not the
-            # pi session jsonl log. Different path, different purpose:
-            #   snapshot  : ~/.pi/agent/workgraph/sessions/wts-<name>.json
-            #                — small JSON tracking status, cwd, branch, etc.
-            #                  `wg-status` reads this; safe to delete because
-            #                  the permanent history lives on the demand
-            #                  record via claimedBy / resolvedBy.
-            #   pi log    : ~/.pi/agent/sessions/--<cwd-hash>--/<ts>_<uuid>.jsonl
-            #                — full tool-call history; audit trail for
-            #                  evidence-scraping later. NEVER touched here.
+            # Remove snapshot (NOT the pi session jsonl — different path)
             snap = Path.home() / ".pi/agent/workgraph/sessions" / f"wts-{name}.json"
             try:
                 if snap.exists():
                     snap.unlink()
-                    print(f"[wg-teardown] removed stale snapshot {snap}", flush=True)
+                    print(f"[wg-teardown] removed snapshot {snap}", flush=True)
             except Exception as exc:
                 print(f"[wg-teardown] warn: could not remove {snap}: {exc}", flush=True)
-            # Remove from the swarm's tracked-worker set so its slot frees
-            # up without waiting for lazy-reap in count_live_wts_sessions.
+            # Unregister from swarm fleet
             try:
                 from hermes_cli.workgraph import unregister_spawned_worker
-                unregister_spawned_worker(f"wts-{name}")
-                print(f"[wg-teardown] untracked wts-{name} from swarm fleet", flush=True)
+                unregister_spawned_worker(session_name)
+                print(f"[wg-teardown] untracked {session_name}", flush=True)
             except Exception as exc:
                 print(f"[wg-teardown] warn: could not untrack: {exc}", flush=True)
             print(f"[wg-teardown] running: wts rm {name}", flush=True)
@@ -7143,12 +7158,14 @@ Examples:
     )
     wg_teardown_parser.add_argument("--name", default=None,
         help="Override auto-detected worker name")
+    wg_teardown_parser.add_argument("--hard", action="store_true",
+        help="Full cleanup: kill tmux + remove worktree + branch (default: soft)")
     wg_teardown_parser.add_argument("--delay", type=int, default=3,
-        help="Seconds to wait before tearing down (default: 3)")
+        help="Seconds to wait before hard teardown (default: 3)")
     wg_teardown_parser.add_argument("--dry-run", action="store_true",
         help="Print the plan without executing")
     wg_teardown_parser.add_argument("--force", action="store_true",
-        help="Bypass the dirty/unpushed guard (DESTROYS uncommitted work)")
+        help="Bypass the dirty/unpushed guard on --hard (DESTROYS uncommitted work)")
     wg_teardown_parser.set_defaults(func=cmd_wg_teardown)
 
     wg_pr_watch_parser = subparsers.add_parser(

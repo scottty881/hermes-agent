@@ -413,12 +413,81 @@ def scan_and_act(
     return actions
 
 
+def reap_merged_workers(github_repo: str | None = None) -> list[str]:
+    """Find workers whose PRs are merged or closed and hard-teardown them.
+
+    Scans all live wts-* sessions, matches them to PRs, and if the PR is
+    MERGED or CLOSED, runs `hermes wg-teardown --hard --name <slug> --force`
+    to clean up the worktree and tmux session.
+
+    Returns list of actions taken.
+    """
+    prs = list_open_prs(github_repo)  # only gets OPEN prs
+    # We need to also check merged/closed PRs for our workers.
+    # Use gh pr list --state all to find recently merged/closed ones.
+    all_pr_cmd = ["pr", "list", "--state", "all", "--limit", "50",
+                  "--json", "number,headRefName,state,mergedAt"]
+    if github_repo:
+        all_pr_cmd += ["--repo", github_repo]
+    rc, out = _gh(*all_pr_cmd)
+    if rc != 0:
+        return []
+    try:
+        all_prs = json.loads(out)
+    except Exception:
+        return []
+
+    # Build branch→state map for merged/closed PRs
+    settled: dict[str, dict] = {}  # branch → {state, number, mergedAt}
+    for pr in all_prs:
+        state = (pr.get("state") or "").upper()
+        if state in ("MERGED", "CLOSED"):
+            branch = pr.get("headRefName") or ""
+            if branch:
+                settled[branch] = pr
+
+    # Check each live wts session
+    sessions = _list_wts_sessions()
+    actions: list[str] = []
+    for sess_name, branch in sessions.items():
+        if not sess_name.startswith("wts-"):
+            continue
+        # Check if this session's branch has a merged/closed PR
+        pr_info = settled.get(branch)
+        if not pr_info:
+            # Also check if session name contains a PR number that's settled
+            for b, info in settled.items():
+                if b in sess_name or str(info.get("number", "")) in sess_name:
+                    pr_info = info
+                    break
+        if not pr_info:
+            continue
+
+        state = (pr_info.get("state") or "").upper()
+        pr_num = pr_info.get("number", "?")
+        slug = sess_name.replace("wts-", "", 1)
+
+        # Hard teardown via subprocess (we're not inside the worker's tmux)
+        try:
+            p = subprocess.run(
+                ["hermes", "wg-teardown", "--hard", "--force", "--name", slug],
+                text=True, capture_output=True, timeout=30,
+            )
+            if p.returncode == 0:
+                actions.append(f"reaped {sess_name} (PR #{pr_num} {state})")
+            else:
+                actions.append(f"reap failed for {sess_name}: {(p.stderr or p.stdout or '')[:100]}")
+        except Exception as exc:
+            actions.append(f"reap error for {sess_name}: {exc}")
+    return actions
+
+
 def run_watcher(
     github_repo: str | None = None,
     local_repo: str | None = None,
     interval: float | None = None,
 ) -> None:
-    """Main loop: poll PRs, nudge or create demands, sleep, repeat."""
+    """Main loop: poll PRs, nudge or create demands, reap merged, sleep, repeat."""
     poll_s = interval if interval is not None else POLL_INTERVAL_S
     effective_github = github_repo or REPO or None
     from hermes_cli.workgraph import DEFAULT_REPO
@@ -429,8 +498,11 @@ def run_watcher(
         ts = time.strftime("%H:%M:%S")
         try:
             actions = scan_and_act(github_repo=effective_github, local_repo=effective_local)
-            if actions:
-                for a in actions:
+            # Reap workers whose PRs are merged/closed
+            reaped = reap_merged_workers(github_repo=effective_github)
+            all_actions = actions + reaped
+            if all_actions:
+                for a in all_actions:
                     print(f"[{ts}] {a}", flush=True)
             else:
                 prs = list_open_prs(effective_github)
@@ -439,7 +511,7 @@ def run_watcher(
                 passing = sum(1 for p in wg_prs if p.check_status == "pass")
                 pending = sum(1 for p in wg_prs if p.check_status == "pending")
                 reviews = sum(1 for p in wg_prs if p.review_decision == "CHANGES_REQUESTED")
-                print(f"[{ts}] {len(wg_prs)} PRs: {passing} green, {pending} pending, {failing} CI-fail, {reviews} changes-requested (no action needed)", flush=True)
+                print(f"[{ts}] {len(wg_prs)} PRs: {passing} green, {pending} pending, {failing} CI-fail, {reviews} changes-requested", flush=True)
         except Exception as exc:
             print(f"[{ts}] error: {exc}", flush=True)
         time.sleep(poll_s)
