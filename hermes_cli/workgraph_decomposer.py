@@ -28,7 +28,7 @@ from hermes_cli.workgraph import (
 
 logger = logging.getLogger(__name__)
 
-MAX_TICKETS = 15
+MAX_TICKETS = 30
 MIN_TICKETS = 1
 
 
