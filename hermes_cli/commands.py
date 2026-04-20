@@ -193,6 +193,12 @@ COMMAND_REGISTRY: list[CommandDef] = [
                cli_only=True, aliases=("wg-request",), args_hint="<session-id> <message>"),
     CommandDef("wg-inbox", "Show recent supervisor requests for this session", "Tools & Skills",
                cli_only=True, args_hint="[session-id]"),
+    CommandDef("wg-status", "Unified view of workers × demands × swarm state", "Tools & Skills",
+               cli_only=True, args_hint="[--all] [--reap]"),
+    CommandDef("wg-teardown", "Teardown a worker (tmux + worktree + branch)", "Tools & Skills",
+               cli_only=True, args_hint="[--name <slug>] [--force] [--dry-run]"),
+    CommandDef("wg-pr-watch", "PR watcher: nudge sessions with failing CI or review feedback", "Tools & Skills",
+               cli_only=True, args_hint="[--status] [--once] [--repo <owner/name>]"),
 
     # Info
     CommandDef("commands", "Browse all commands and skills (paginated)", "Info",

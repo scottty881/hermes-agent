@@ -5645,6 +5645,12 @@ class HermesCLI:
             self._handle_wg_decompose_command(cmd_original)
         elif canonical == "wg-send":
             self._handle_wg_send_command(cmd_original)
+        elif canonical == "wg-status":
+            self._handle_wg_status_command(cmd_original)
+        elif canonical == "wg-teardown":
+            self._handle_wg_teardown_command(cmd_original)
+        elif canonical == "wg-pr-watch":
+            self._handle_wg_pr_watch_command(cmd_original)
         elif canonical == "wg-inbox":
             self._handle_wg_inbox_command(cmd_original)
         elif canonical == "rollback":
@@ -7590,6 +7596,48 @@ class HermesCLI:
             print("  audit: ~/.pi/agent/workgraph/requests/" + f"{target}.jsonl")
         except Exception as e:
             print(f"Workgraph send error: {e}")
+
+    def _handle_wg_status_command(self, command: str):
+        """/wg-status [--all] [--reap] — unified workers × demands × swarm view."""
+        import subprocess
+        tokens = command.split()[1:]
+        cmd = ["hermes", "wg-status"] + tokens
+        try:
+            result = subprocess.run(cmd, text=True, capture_output=True, timeout=30)
+            if result.stdout:
+                print(result.stdout.rstrip())
+            if result.stderr:
+                print(result.stderr.rstrip())
+        except Exception as exc:
+            print(f"wg-status error: {exc}")
+
+    def _handle_wg_teardown_command(self, command: str):
+        """/wg-teardown [--name <slug>] [--force] [--dry-run] — teardown a worker."""
+        import subprocess
+        tokens = command.split()[1:]
+        cmd = ["hermes", "wg-teardown"] + tokens
+        try:
+            result = subprocess.run(cmd, text=True, capture_output=True, timeout=30)
+            if result.stdout:
+                print(result.stdout.rstrip())
+            if result.stderr:
+                print(result.stderr.rstrip())
+        except Exception as exc:
+            print(f"wg-teardown error: {exc}")
+
+    def _handle_wg_pr_watch_command(self, command: str):
+        """/wg-pr-watch [--status] [--once] [--repo <owner/name>] — PR watcher."""
+        import subprocess
+        tokens = command.split()[1:]
+        cmd = ["hermes", "wg-pr-watch"] + tokens
+        try:
+            result = subprocess.run(cmd, text=True, capture_output=True, timeout=60)
+            if result.stdout:
+                print(result.stdout.rstrip())
+            if result.stderr:
+                print(result.stderr.rstrip())
+        except Exception as exc:
+            print(f"wg-pr-watch error: {exc}")
 
     def _handle_wg_inbox_command(self, command: str):
         parts = command.split(None, 1)
