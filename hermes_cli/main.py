@@ -5011,18 +5011,19 @@ def cmd_wg_pr_watch(args):
     from hermes_cli.workgraph_pr_watcher import (
         print_pr_status,
         run_watcher,
-        scan_and_create_fixes,
+        scan_and_act,
     )
     github_repo = getattr(args, "repo", None)
     local_repo = getattr(args, "local_repo", None)
     if getattr(args, "status", False):
         print_pr_status(github_repo)
     elif getattr(args, "once", False):
-        created = scan_and_create_fixes(github_repo=github_repo, local_repo=local_repo)
-        for d in created:
-            print(f"created: {d['id']} {d['brief'][:80]}")
-        if not created:
-            print("no new fix demands needed")
+        actions = scan_and_act(github_repo=github_repo, local_repo=local_repo)
+        if actions:
+            for a in actions:
+                print(a)
+        else:
+            print("no action needed")
     else:
         run_watcher(
             github_repo=github_repo,

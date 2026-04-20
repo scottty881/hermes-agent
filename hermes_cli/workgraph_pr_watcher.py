@@ -280,26 +280,158 @@ def print_pr_status(repo: str | None = None) -> None:
         ))
 
 
+# ---------------------------------------------------------------------------
+# Session matching: find the tmux session that owns a PR branch
+# ---------------------------------------------------------------------------
+
+def _list_wts_sessions() -> dict[str, str]:
+    """Return {session_name: branch_or_slug} for all live wts-* tmux sessions."""
+    import pathlib
+    result: dict[str, str] = {}
+    # Pull branch info from workgraph snapshots
+    snap_dir = pathlib.Path.home() / ".pi/agent/workgraph/sessions"
+    if snap_dir.exists():
+        for p in snap_dir.glob("*.json"):
+            try:
+                s = json.loads(p.read_text())
+                result[s["id"]] = s.get("branch") or s["id"]
+            except Exception:
+                pass
+    # Also check live tmux sessions not in snapshots
+    for sock in ("vm", None):
+        cmd = ["tmux"] + (["-L", sock] if sock else []) + ["list-sessions", "-F", "#S"]
+        try:
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=2)
+            for line in out.splitlines():
+                name = line.strip()
+                if name.startswith("wts-") and name not in result:
+                    result[name] = name
+        except Exception:
+            pass
+    return result
+
+
+def find_session_for_pr(pr: PRStatus) -> str | None:
+    """Find a live tmux session that has the PR's branch checked out.
+
+    Matches by:
+      1. Session named wts-PR-<number>*
+      2. Session whose snapshot branch matches the PR branch
+      3. Session named after the PR's branch slug
+    """
+    from hermes_cli.workgraph import nudge_tmux_pane as _  # noqa: just verify import
+    sessions = _list_wts_sessions()
+    pr_num = str(pr.number)
+    for sess_name, branch in sessions.items():
+        # Match by PR number in session name
+        if f"PR-{pr_num}" in sess_name:
+            return sess_name
+        # Match by branch name
+        if branch == pr.branch:
+            return sess_name
+        # Match by slug in session name matching branch slug
+        slug_part = sess_name.replace("wts-", "")
+        if slug_part and slug_part in pr.branch:
+            return sess_name
+    return None
+
+
+def nudge_session_for_pr(pr: PRStatus) -> tuple[str | None, str]:
+    """Find the session owning this PR and nudge it with an appropriate message.
+
+    Returns (session_name_or_None, action_description).
+    """
+    from hermes_cli.workgraph import nudge_tmux_pane
+
+    session = find_session_for_pr(pr)
+    if not session:
+        return None, "no session found"
+
+    parts = []
+    if pr.check_status == "fail":
+        failing_str = ", ".join(pr.failing_checks[:3])
+        parts.append(
+            f"CI is failing on your PR #{pr.number}: {failing_str}. "
+            f"Run `gh pr checks {pr.number}` to see details, diagnose the failures, "
+            f"fix the code, and push."
+        )
+    if pr.review_decision == "CHANGES_REQUESTED":
+        parts.append(
+            f"Reviewers have requested changes on PR #{pr.number}. "
+            f"Run `gh pr view {pr.number} --comments` to read the feedback, "
+            f"address each comment, commit, and push."
+        )
+    if not parts:
+        return session, "nothing to nudge"
+
+    msg = " ".join(parts) + " Do not wait for human feedback."
+    nudged = nudge_tmux_pane(session, msg)
+    action = f"nudged {session}" if nudged else f"nudge failed for {session}"
+    return session, action
+
+
+# ---------------------------------------------------------------------------
+# Main loop: prefer nudging existing sessions, fall back to demands
+# ---------------------------------------------------------------------------
+
+
+def scan_and_act(
+    github_repo: str | None = None,
+    local_repo: str | None = None,
+) -> list[str]:
+    """One scan pass: for each PR needing attention, nudge or create demand.
+
+    Strategy:
+      1. If a live session owns the PR branch → nudge it directly.
+      2. If no session found → create a fix/review demand for the swarm.
+    """
+    prs = list_open_prs(github_repo)
+    actions: list[str] = []
+    for pr in prs:
+        if pr.is_draft:
+            continue
+        if not is_workgraph_pr(pr):
+            continue
+        needs_action = pr.check_status == "fail" or pr.review_decision == "CHANGES_REQUESTED"
+        if not needs_action:
+            continue
+
+        # Try nudging an existing session first
+        session, action = nudge_session_for_pr(pr)
+        if session:
+            actions.append(f"PR #{pr.number}: {action}")
+        else:
+            # No session → create a demand for the swarm
+            if pr.check_status == "fail":
+                d = create_fix_demand(pr, local_repo=local_repo)
+                if d:
+                    actions.append(f"PR #{pr.number}: created fix-ci demand {d['id']}")
+            if pr.review_decision == "CHANGES_REQUESTED":
+                d = create_review_demand(pr, local_repo=local_repo)
+                if d:
+                    actions.append(f"PR #{pr.number}: created fix-review demand {d['id']}")
+    return actions
+
+
 def run_watcher(
     github_repo: str | None = None,
     local_repo: str | None = None,
     interval: float | None = None,
 ) -> None:
-    """Main loop: poll PRs, create fix demands, sleep, repeat."""
+    """Main loop: poll PRs, nudge or create demands, sleep, repeat."""
     poll_s = interval if interval is not None else POLL_INTERVAL_S
     effective_github = github_repo or REPO or None
     from hermes_cli.workgraph import DEFAULT_REPO
     effective_local = local_repo or DEFAULT_REPO
-    logger.info("PR watcher started (github=%s, local=%s, interval=%ds)",
-                effective_github, effective_local, poll_s)
-    print(f"[pr-watcher] monitoring PRs (github={effective_github}, local_repo={effective_local}, interval={poll_s}s)")
+    print(f"[pr-watcher] monitoring PRs (github={effective_github}, local_repo={effective_local}, interval={poll_s}s)", flush=True)
 
     while True:
+        ts = time.strftime("%H:%M:%S")
         try:
-            created = scan_and_create_fixes(github_repo=effective_github, local_repo=effective_local)
-            if created:
-                for d in created:
-                    print(f"[pr-watcher] created demand {d['id']}: {d['brief'][:80]}")
+            actions = scan_and_act(github_repo=effective_github, local_repo=effective_local)
+            if actions:
+                for a in actions:
+                    print(f"[{ts}] {a}", flush=True)
             else:
                 prs = list_open_prs(effective_github)
                 wg_prs = [pr for pr in prs if is_workgraph_pr(pr)]
@@ -307,11 +439,9 @@ def run_watcher(
                 passing = sum(1 for p in wg_prs if p.check_status == "pass")
                 pending = sum(1 for p in wg_prs if p.check_status == "pending")
                 reviews = sum(1 for p in wg_prs if p.review_decision == "CHANGES_REQUESTED")
-                ts = time.strftime("%H:%M:%S")
-                print(f"[{ts}] {len(wg_prs)} PRs: {passing} green, {pending} pending, {failing} CI-fail, {reviews} changes-requested")
+                print(f"[{ts}] {len(wg_prs)} PRs: {passing} green, {pending} pending, {failing} CI-fail, {reviews} changes-requested (no action needed)", flush=True)
         except Exception as exc:
-            logger.exception("PR watcher scan error: %s", exc)
-            print(f"[pr-watcher] error: {exc}")
+            print(f"[{ts}] error: {exc}", flush=True)
         time.sleep(poll_s)
 
 
