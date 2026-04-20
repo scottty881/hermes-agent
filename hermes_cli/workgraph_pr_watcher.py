@@ -66,6 +66,25 @@ def _gh(*args: str, timeout: float = 30.0) -> tuple[int, str]:
         return 255, str(exc)
 
 
+def _refresh_mergeable(pr_number: int, repo: str | None = None) -> str:
+    """Force GitHub to compute fresh mergeability for a single PR.
+
+    `gh pr list` returns cached/stale mergeable values. `gh pr view` forces
+    a fresh computation. We only call this for PRs where the bulk list
+    returned UNKNOWN.
+    """
+    cmd = ["pr", "view", str(pr_number), "--json", "mergeable"]
+    if repo:
+        cmd += ["--repo", repo]
+    rc, out = _gh(*cmd, timeout=15)
+    if rc != 0:
+        return "UNKNOWN"
+    try:
+        return (json.loads(out).get("mergeable") or "UNKNOWN").upper()
+    except Exception:
+        return "UNKNOWN"
+
+
 def list_open_prs(repo: str | None = None) -> list[PRStatus]:
     """Fetch all open PRs with their check status and mergeable state."""
     cmd = ["pr", "list", "--state", "open", "--limit", "100",
@@ -104,8 +123,14 @@ def list_open_prs(repo: str | None = None) -> list[PRStatus]:
             check_status = "pass"
         else:
             check_status = "unknown"
+        mergeable = (pr.get("mergeable") or "UNKNOWN").upper()
+        pr_number = pr["number"]
+        # GitHub's bulk list endpoint caches mergeability. For UNKNOWN
+        # values, force a fresh check via per-PR gh pr view.
+        if mergeable == "UNKNOWN" and not bool(pr.get("isDraft")):
+            mergeable = _refresh_mergeable(pr_number, repo)
         result.append(PRStatus(
-            number=pr["number"],
+            number=pr_number,
             title=pr.get("title") or "",
             branch=pr.get("headRefName") or "",
             url=pr.get("url") or "",
@@ -114,7 +139,7 @@ def list_open_prs(repo: str | None = None) -> list[PRStatus]:
             check_status=check_status,
             failing_checks=failing,
             review_decision=pr.get("reviewDecision"),
-            mergeable=(pr.get("mergeable") or "UNKNOWN").upper(),
+            mergeable=mergeable,
         ))
     return result
 
