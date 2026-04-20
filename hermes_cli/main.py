@@ -5377,7 +5377,7 @@ def cmd_wg_teardown(args):
         return
 
     # ==================================================================
-    # SOFT TEARDOWN (default): just free the swarm slot
+    # SOFT TEARDOWN (default): free the swarm slot + kill devenv panes
     # ==================================================================
     if not hard:
         try:
@@ -5385,9 +5385,30 @@ def cmd_wg_teardown(args):
             unregister_spawned_worker(session_name)
         except Exception:
             pass
+        # Kill devenv panes to free memory (~365MB each). The agent pane
+        # stays alive so the PR watcher can still nudge it.
+        try:
+            panes = subprocess.check_output(
+                ["tmux", "-L", "vm", "list-panes", "-t", session_name,
+                 "-F", "#{pane_id}:#{pane_current_command}"],
+                stderr=subprocess.DEVNULL, text=True, timeout=3,
+            ).strip().splitlines()
+            for line in panes:
+                if ":devenv" in line:
+                    pane_id = line.split(":")[0]
+                    subprocess.run(
+                        ["tmux", "-L", "vm", "send-keys", "-t", pane_id, "C-c"],
+                        stderr=subprocess.DEVNULL, timeout=2,
+                    )
+                    subprocess.run(
+                        ["tmux", "-L", "vm", "send-keys", "-t", pane_id, "exit", "Enter"],
+                        stderr=subprocess.DEVNULL, timeout=2,
+                    )
+        except Exception:
+            pass  # non-fatal; devenv cleanup is best-effort
         print(f"soft teardown: freed swarm slot for '{name}'")
         print(f"  tmux session {session_name} stays alive for PR lifecycle")
-        print(f"  worktree stays on disk")
+        print(f"  devenv panes killed to free memory")
         print(f"  PR watcher will hard-teardown once PR merges/closes")
         return
 
